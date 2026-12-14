@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cogbus"
+version = "0.1.0"
+description = "A small ROS-inspired node, topic and bus framework for long-running asyncio loops. Standard library only."
+readme = "README.md"
+requires-python = ">=3.11"
+# An SPDX expression (PEP 639). License classifiers are deliberately absent:
+# setuptools refuses a project that declares both.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "The Real Cat AI Labs", email = "innovate@therealcat.ai" }]
+keywords = ["asyncio", "pubsub", "message-bus", "supervisor", "agents", "ros"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Angiebio/cogbus"
+Issues = "https://github.com/Angiebio/cogbus/issues"
+Changelog = "https://github.com/Angiebio/cogbus/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+# Bounded above: tests/conftest.py drives async tests through a pytest hook,
+# so a new major version of pytest is checked before it is accepted.
+test = ["pytest>=8,<10"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"*" = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Lets `pytest` run straight from a fresh clone, before `pip install -e .`.
+pythonpath = ["src", "tests"]
+addopts = "-ra"
