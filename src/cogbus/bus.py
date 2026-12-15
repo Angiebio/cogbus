@@ -417,9 +417,6 @@ class MessageBus:
         the call waits for itself until something outside stops the bus (or
         ``handler_timeout``, if set, cancels the handler). Either way, to shut
         down on a message, hand the stop to a task of your own and return.
-
-        Raises FrameworkError on an event loop with an eager task factory,
-        which 0.1.0 does not support (README, "Known limitations").
         """
         dispatcher = self._task
         if drain and self.running:

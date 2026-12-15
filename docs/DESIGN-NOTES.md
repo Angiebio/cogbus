@@ -288,36 +288,49 @@ They follow the same rules as a single node:
 
 1. **A bulk call is a word to every node registered when it is called,**
    given at that moment, as if the owner had called `start()` or `stop()` on
-   each one then. It reaches the nodes later, in order, but its word is no
-   newer than the moment it was made.
+   each one then. That "as if" is about precedence, not delivery: the word
+   ranks against every other word by the moment it was made, but it reaches
+   the nodes later, one at a time, in order, and a node it has not reached
+   has not heard it. Nothing makes it arrive everywhere at once, or finish
+   if the call is cancelled.
 2. **The owner's last word wins, whoever spoke it.** A word given to one
    node after a bulk call (a direct `stop()` after `start_all`, a direct
    `start()` after `stop_all`) is newer, and the bulk call skips that node. A
    later bulk call overtakes an earlier one: `start_all` gives way to any
    later `start_all` or `stop_all`, and `stop_all` to a later `start_all`;
-   the overtaken call stops at the node it is on, undoes nothing, and
-   returns. Two `stop_all` calls agree, so both carry on, and both return
-   with everything stopped.
+   the overtaken call is not interrupted, but once the node it is on has
+   finished it skips the rest, undoes nothing, and returns. Two `stop_all`
+   calls agree, so both carry on, and both return with everything stopped.
 3. **It acts only on members.** Before each node it asks again whether that
-   node is still registered, as the same object. A node unregistered or
-   replaced since the call is left alone; one registered after it is not part
-   of it.
+   node is still registered, as the same object. A node replaced by another
+   object since the call, or unregistered and not registered again, is left
+   alone; one registered after it is not part of it. The question is about
+   identity, not history: a node unregistered and then registered again as
+   the same object is a member when the call reaches it, and the call acts
+   on it.
 4. **A failed `start_all` undoes only what it did.** It closes the lives its
    own task opened, newest first, and only while nobody has said anything
    newer to that node or to the registry. A node that was already running, or
    that its owner or another call has restarted since, is not its to undo.
 
-What these rules cost: an overtaken `start_all` returns before the later call
-has finished, so wait for the latest call to know the outcome. A supervisor
-may restart a crashed node that a `stop_all` has not reached yet (the word is
-given at the call, but the node hears it when its turn comes); the
-`stop_all` then stops it. And a node that crashed during a failed
-`start_all` and was restarted by a supervisor is left to the supervisor.
+What these rules cost: an overtaken call is not cut short in the middle of a
+node; it skips its remaining nodes once the await it is in has settled. That
+can be before or after the later call has finished, and a `start_all` whose
+current node fails still raises that error, so wait for the latest call to
+know the outcome. A supervisor may restart a crashed node that a `stop_all`
+has not reached yet (the word is given at the call, but the node hears it
+when its turn comes); the `stop_all` then stops it. Cancelling a `stop_all`
+ends its traversal: the stops it has issued stand, and the nodes it has not
+reached are untouched, so keep the shutdown task and await it, or call
+`stop_all` again. And a node that crashed during a failed `start_all` and
+was restarted by a supervisor is left to the supervisor.
 
 `tests/interleavings.py` drives `start_all`, `stop_all`, `unregister` and
 `register` among its other calls and checks these four rules at the moment
-each bulk call reaches a node; `tests/test_registry_lifetimes.py` pins the
-review's three sequences and their neighbours.
+each bulk call reaches a node. It does not check that a call reaches every
+node it should; the unit tests check that only in the basic cases.
+`tests/test_registry_lifetimes.py` pins the review's three sequences and
+their neighbours.
 
 ## 6. Supervision
 
@@ -504,29 +517,38 @@ Not promises. Roughly in the order we think they matter:
 
 ## 14. Known limitations
 
-Six independent reviews of this package looked for concurrency, lifecycle
+Seven independent reviews of this package looked for concurrency, lifecycle
 and cleanup defects before release. The fourth found that the latest of them
 shared one cause, the fifth that the rule written then covered tasks but not
 lifetimes, and the sixth that the registry's bulk calls had not been brought
 under it; sections 5b and 5c now cover all three, and `tests/interleavings.py`
-looks for what no reviewer thought of. Every reported reproduction is a
-regression test (`tests/test_interactions.py`, `tests/test_validation.py`,
+looks for what no reviewer thought of. The seventh found that some of the
+limits below were wider than first written, and they are written here as it
+found them. Every reported reproduction from the first six is a regression
+test (`tests/test_interactions.py`, `tests/test_validation.py`,
 `tests/test_review_pass2.py` to `tests/test_review_pass4.py`,
 `tests/test_lifetimes.py`, `tests/test_registry_lifetimes.py` and
 `tests/test_review_pass6.py`), and CHANGELOG.md lists them. The findings that
 were not fixed, and the limits the fixes leave, are these:
 
-- **Eager task factories are not supported, and are refused.** On Python 3.12
-  and later, an event loop with `asyncio.eager_task_factory` (or any factory
-  that runs a task before `create_task` returns) makes `MessageBus.start()`,
-  `BaseNode.start()`, `LoopSupervisor.start()` and `check_once()` raise
-  `FrameworkError`. The lifecycle code relies on a new task not running
-  before the function that made it has recorded it (section 5b); under eager
-  execution user code runs in the middle of those functions, and the sixth
-  review showed a health pass crashing and a bus staying up after a handler
-  stopped it. Supporting it means making each of the seven places that create
-  a task safe, and teaching the hunter to start tasks eagerly so that the fix
-  is shown, not assumed. Not in 0.1.0.
+- **Eager task scheduling is not supported, and its refusal is
+  best-effort.** cogbus needs non-eager task scheduling for as long as it
+  runs. On Python 3.12 and later, `MessageBus.start()`, `BaseNode.start()`,
+  `LoopSupervisor.start()` and `check_once()` raise `FrameworkError` on an
+  event loop using the standard eager factories (`asyncio.eager_task_factory`
+  and `asyncio.create_eager_task_factory`) or any factory that runs their
+  probe task eagerly. Detection is cached by factory identity, and those four
+  checks do not guard every later task creation: a selective or stateful
+  factory, one that behaves differently for the probe, or eager execution
+  switched on after startup, can get past it. The lifecycle code relies on a
+  new task not running before the function that made it has recorded it
+  (section 5b); under eager execution user code runs in the middle of those
+  functions, and the sixth review showed a health pass crashing and a bus
+  staying up after a handler stopped it. The seventh switched a factory
+  that had passed the probe to eager behaviour and saw the same bus stay up.
+  Supporting it means making each of the seven places that create a task
+  safe, and teaching the hunter to start tasks eagerly so that the fix is
+  shown, not assumed. Not in 0.1.0.
 - **What the hunter does not cover.** `tests/interleavings.py` drives a few
   nodes through random lifecycle, supervisor, bus and registry calls on an
   event loop it controls. It does not cover: hooks that never finish (its
@@ -539,16 +561,39 @@ were not fixed, and the limits the fixes leave, are these:
   selector loop); and some of its checks run when a state changes, a call
   returns or the run ends, rather than after every callback. A node's
   publishing from inside its own life is allowed to be refused; the hunter
-  does not insist that a valid one succeeds. Unit tests cover each of these
-  areas, but not their interleavings.
+  does not insist that a valid one succeeds. Nor does it establish that a
+  bulk call reaches every node it should: its registry checks judge what a
+  call does at each node it reaches, and the seventh review's mutants that
+  made `start_all` or `stop_all` return without visiting any node survived
+  4,000 seeds. Unit tests cover only part of this, one call at a time: they
+  catch a bulk call that misses its nodes in the basic cases, the eager
+  tests establish only that the standard eager factories are refused, and
+  nothing in the suite tests integration with real I/O.
 - **`bus.stop(drain=True)` from a handler waits for itself** until something
   outside stops the bus or `handler_timeout` cancels the handler (section 5b).
 - **`supervisor.stop()` cannot hold back a restart whose `on_start` swallows
   the cancellation**; the node can be RUNNING when it returns (section 5b).
 - **Bulk calls have the boundaries of section 5c**: an overtaken `start_all`
-  returns early; a supervisor may restart a crashed node a `stop_all` has not
-  reached yet; a node restarted by a supervisor during a failed `start_all`
-  is not undone.
+  or `stop_all` is not interrupted, but skips its remaining nodes once the
+  await it is in has settled, which can be before or after the later call
+  has finished (a `start_all` whose current node fails still raises); a
+  supervisor may restart a crashed node a `stop_all` has not reached yet; a
+  node restarted by a supervisor during a failed `start_all` is not undone.
+- **Cancelling `stop_all()` ends the traversal.** It stops one node at a
+  time; stops already issued remain committed, but nodes it has not reached
+  are untouched. Retain and await the shutdown task, or retry the bulk stop.
+- **Membership is checked by object identity** when a bulk call reaches each
+  node. Unregistering and re-registering the same object does not invalidate
+  an earlier bulk call's plan: the call still acts on it (section 5c, rule 3).
+  Tracking registration generations would close this; 0.1.0 does not.
+- **Budget events can arrive out of order.** Each `record_usage()` call
+  fixes its events, contents and all, before it awaits, so each event is a
+  true account of the call that made it. But concurrent calls may deliver
+  those snapshots out of order through an `on_event` sink that awaits: with
+  a slow sink, a consumer can receive `exhausted` (SUSPENDED) and then an
+  earlier call's THROTTLED events while the ledger is SUSPENDED. The events are
+  not a serialised current-state feed; serialise reporting when ordering
+  matters.
 
 - **Late handlers are not capped.** A handler that outlives `handler_timeout`
   and ignores cancellation keeps running while later messages start new handler

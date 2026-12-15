@@ -1,4 +1,4 @@
-"""Eager task factories are not supported in 0.1.0, and are refused loudly.
+"""Eager task factories are not supported in 0.1.0. The standard ones are refused loudly (best-effort; see below).
 
 Every lifecycle function in this package relies on one thing asyncio
 normally guarantees: ``create_task`` returns before the new task takes its
@@ -35,7 +35,9 @@ def refuse_eager_tasks(who: str) -> None:
 
     Called where work begins: ``MessageBus.start``, ``BaseNode.start``,
     ``LoopSupervisor.start`` and ``check_once``. Asked of the factory by
-    trying it once, so a custom eager factory is caught as well as asyncio's.
+    trying it once, so a custom factory that runs the probe eagerly is caught too.
+    Best-effort: the answer is cached per factory, so a factory that changes its
+    behaviour later, or treats this probe differently from real work, can get past it.
     """
     loop = asyncio.get_running_loop()
     factory = loop.get_task_factory()

@@ -99,8 +99,8 @@ class NodeRegistry:
     # ------------------------------------------------------------------
 
     # A bulk call is a word to every node registered when it is called, given
-    # at that moment, as if the owner had called start() or stop() on each one
-    # then. It reaches the nodes one at a time, with awaits in between, and the
+    # at that moment, and it takes precedence as if the owner had called start() or
+    # stop() on each one then (precedence only: delivery is still one node at a time). It reaches the nodes one at a time, with awaits in between, and the
     # world moves on in those awaits: so before each node it asks again whether
     # its word is still the last one (DESIGN-NOTES, section 5c).
     #
@@ -119,14 +119,17 @@ class NodeRegistry:
         """Start every node: stores, then loops, then sensors.
 
         If one fails to start, the lives this call opened are closed again
-        and the error is raised. All or nothing beats a system that is half
-        awake. (Nodes that were already running are not this call's to undo.)
+        and the error is raised. Nodes that were already running are not this
+        call's to undo.
 
         The owner's last word wins here too. The call speaks to the nodes
         registered when it is made. A later ``start_all`` or ``stop_all``
-        overtakes it: it stops at the node it is on, undoes nothing, and
-        returns, leaving the rest to the later call. A node stopped by hand,
-        or unregistered, after the call was made is left alone.
+        overtakes it: it is not interrupted, but once the node it is on has
+        finished it skips the rest, undoes nothing, and returns (or raises,
+        if that node failed), leaving the rest to the later call. A node
+        stopped by hand, or unregistered, after the call was made is left
+        alone; one unregistered and registered again as the same object is
+        not (DESIGN-NOTES, section 5c).
         """
         self._calls += 1
         mine = self._calls
@@ -193,9 +196,11 @@ class NodeRegistry:
         One node failing to stop does not prevent the others from stopping.
 
         The call speaks to the nodes registered when it is made. A later
-        ``start_all`` overtakes it (it returns where it is); a later
-        ``stop_all`` agrees with it, and both go on to the end. A node started
-        by hand, or unregistered, after the call was made is left alone.
+        ``start_all`` overtakes it (once the node it is on has finished, it
+        skips the rest and returns); a later ``stop_all`` agrees with it, and
+        both go on to the end. A node started by hand, or unregistered, after
+        the call was made is left alone. Cancelling the call ends it where it
+        is: nodes it has not reached are left as they are.
         """
         self._calls += 1
         mine = self._calls

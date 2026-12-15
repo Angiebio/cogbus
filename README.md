@@ -183,14 +183,18 @@ including where the alternatives are simply better.
 
 ## Known limitations in 0.1.0
 
-Six independent reviews looked for concurrency and lifecycle defects before
+Seven independent reviews looked for concurrency and lifecycle defects before
 release. These are what is still open, on purpose and in writing
 (docs/DESIGN-NOTES.md, section 14, has the detail):
 
-- **Eager task factories are refused.** On Python 3.12 and later, a loop using
-  `asyncio.eager_task_factory` (or any factory that runs a task before
-  `create_task` returns) makes `MessageBus.start()`, `BaseNode.start()`,
-  `LoopSupervisor.start()` and `check_once()` raise `FrameworkError`.
+- **Eager task scheduling is not supported, and its refusal is best-effort.**
+  cogbus needs non-eager task scheduling for as long as it runs: no task it
+  creates may run before `create_task` returns. `MessageBus.start()`,
+  `BaseNode.start()`, `LoopSupervisor.start()` and `check_once()` raise
+  `FrameworkError` on a loop using the standard eager factories (Python 3.12
+  and later) or any factory that runs their probe task eagerly. The check is
+  best-effort and cached by factory identity; a selective or stateful
+  factory, or eager execution switched on after startup, can get past it.
 - **Shutting down from a handler:** hand the stop to a task of your own and
   return. `bus.stop()` from a handler cancels that handler, and
   `bus.stop(drain=True)` from a handler waits for itself.
@@ -199,14 +203,38 @@ release. These are what is still open, on purpose and in writing
   left running.
 - **A cleanup has no deadline unless it is a supervisor's.** A node whose
   `on_stop` never returns holds up every later `start()` and `stop()` of it.
-- **Bulk registry calls give way to later ones.** An overtaken `start_all`
-  returns before the later call has finished; a supervisor may restart a
-  crashed node that a `stop_all` has not reached yet (it is stopped when the
-  `stop_all` gets there).
-- **The interleaving hunter** (`tests/interleavings.py`) does not cover hooks
-  that never finish, budgets, retained-replay ordering beyond a few messages,
-  node replacement in the supervisor, nested nodes, eager execution, or real
-  I/O. Each has unit tests, not interleavings.
+- **Late handlers are not capped.** A handler that overruns `handler_timeout`
+  and ignores cancellation keeps running while later messages start new
+  handler tasks. They are counted (`late_handlers`) and waited for at
+  shutdown, but nothing quarantines or limits them.
+- **Bulk registry calls give way to later ones.** An overtaken `start_all` or
+  `stop_all` is not interrupted: it lets the node it is on finish, then skips
+  the rest. That can be before or after the later call has finished, and a
+  `start_all` whose current node fails still raises, so wait for the latest
+  call to know the outcome. A supervisor may restart a crashed node that a
+  `stop_all` has not reached yet (it is stopped when the `stop_all` gets
+  there).
+- **Cancelling `stop_all()` ends the traversal.** Stops already issued stand,
+  but nodes it has not reached are left untouched. Keep the shutdown task and
+  await it, or call `stop_all()` again.
+- **Bulk calls check membership by object identity.** Before each node, a
+  bulk call asks whether that very object is still registered. Unregistering
+  and re-registering the same object does not take it out of an earlier
+  call's plan.
+- **Budget events can arrive out of order.** Each event describes the
+  `record_usage()` call that made it, but concurrent calls can finish
+  delivering their events in any order through an `on_event` sink that
+  awaits. The events are not a serialised feed of the current state;
+  serialise reporting when ordering matters.
+- **The interleaving hunter** (`tests/interleavings.py`) judges what a bulk
+  call does at each node it reaches; it does not establish that the call
+  reaches every node it should. It does not cover hooks that never finish,
+  budgets, retained-replay ordering beyond a few messages, node replacement
+  in the supervisor, nested nodes, eager execution, or real I/O. Unit tests
+  cover parts of this one call at a time: they check that bulk calls reach
+  their nodes in the basic cases, the eager tests establish only that the
+  standard eager factories are refused, and nothing in the suite tests
+  integration with real I/O.
 
 ## Documentation
 

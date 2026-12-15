@@ -294,8 +294,9 @@ and found that the same discipline had not reached the registry. Pinned in
 - **Eager task factories broke the framework's one-step boundaries**
   (`check_once` crashed; a bus stopped by a handler stayed up). Not supported
   in 0.1.0: `MessageBus.start()`, `BaseNode.start()`, `LoopSupervisor.start()`
-  and `check_once()` raise `FrameworkError` on a loop whose task factory runs
-  tasks eagerly. See "Known limitations".
+  and `check_once()` raise `FrameworkError` when they find a task factory
+  that runs tasks eagerly. Finding one is best-effort; see "Known
+  limitations".
 - **A budget transition could be announced twice** when two reports overlapped
   a slow event sink. Each call now decides its announcements before it awaits.
 
@@ -307,8 +308,9 @@ and `stats.last_error` records what was left undone); `bus.stop()` warns that
 promises that a cancelled restart leaves its node FAILED.
 
 Behaviour that changed on purpose: `start_all` no longer stops nodes that were
-already running when it failed; an overtaken `start_all` or `stop_all` returns
-early (section 5c); eager task factories are refused.
+already running when it failed; an overtaken `start_all` or `stop_all` skips
+its remaining nodes once the node it is on has finished (section 5c); eager
+task factories are refused where they are detected.
 
 ### Known limitations
 
@@ -316,17 +318,36 @@ In-process only; no persistence; no backpressure; sequential dispatch; late
 handlers are tracked but not capped. See docs/DESIGN-NOTES.md, sections 2
 and 14, which also has these, left open at release:
 
-- Eager task factories (Python 3.12 and later) are refused, not supported.
+- Eager task scheduling is not supported. The four entry points refuse the
+  standard eager factories (Python 3.12 and later) and any factory that runs
+  their probe eagerly, but the check is best-effort and cached by factory
+  identity: a selective or stateful factory, or eager execution switched on
+  after startup, can get past it.
 - `bus.stop(drain=True)` called from a handler waits for itself.
 - `supervisor.stop()` cannot hold back a restart whose `on_start` swallows
   the cancellation; the node can be left RUNNING.
-- Bulk registry calls: an overtaken `start_all` returns before the later call
-  has finished; a supervisor may restart a crashed node that a `stop_all` has
-  not reached yet; a node restarted by a supervisor during a failed
-  `start_all` is not undone.
-- What the interleaving hunter does not cover: hooks that never finish,
-  budgets, retained-replay ordering beyond a few messages, node replacement in
-  the supervisor, nested nodes, eager execution, real I/O and the platform's
-  own event loops.
+- Bulk registry calls: an overtaken `start_all` or `stop_all` is not
+  interrupted, but skips the rest once the node it is on has finished, which
+  can be before or after the later call has finished (and a `start_all`
+  whose current node fails still raises); a supervisor may restart a crashed
+  node that a `stop_all` has not reached yet; a node restarted by a
+  supervisor during a failed `start_all` is not undone.
+- Cancelling `stop_all()` ends its traversal: stops already issued stand,
+  and nodes it has not reached are left untouched. Keep the shutdown task and
+  await it, or retry.
+- Bulk calls check membership by object identity when they reach each node,
+  so unregistering and re-registering the same object does not take it out of
+  an earlier call's plan.
+- Concurrent `record_usage()` calls may deliver their budget events out of
+  order through an `on_event` sink that awaits. The events are not a
+  serialised feed of the current state; serialise reporting when ordering
+  matters.
+- What the interleaving hunter does not cover: whether a bulk call reaches
+  every node it should (it judges what the call does at each node it
+  reaches), hooks that never finish, budgets, retained-replay ordering beyond
+  a few messages, node replacement in the supervisor, nested nodes, eager
+  execution, real I/O and the platform's own event loops. Unit tests check
+  only part of this: basic bulk-call reach, and that the standard eager
+  factories are refused; nothing tests integration with real I/O.
 
 Tested on Python 3.11, 3.12 and 3.13 on Windows only so far.
