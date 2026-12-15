@@ -260,6 +260,11 @@ await registry.start_all()        # stores, then loops, then sensors
 await registry.stop_all()         # the reverse
 ```
 
+`start_all()` and `stop_all()` speak to every node registered at the moment
+they are called, as if you had called `start()` or `stop()` on each then. A
+later word wins, whether you give it to one node or to all of them, and a
+failed `start_all()` closes only the lives it opened (DESIGN-NOTES, 5c).
+
 `validate_topology()` returns a list of findings:
 
 | Finding | Meaning |

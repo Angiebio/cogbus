@@ -246,26 +246,40 @@ async def test_supervisor_stop_reports_a_restart_that_failed_since_the_last_pass
 
 
 async def test_replay_floors_are_reclaimed_while_other_traffic_keeps_flowing():
+    # Deterministic since the sixth review: it used to assume that the other
+    # queues drained between one replay and the next, which held on 3.13 and
+    # not on 3.11 or 3.12. Now each step waits, on events, for the replay, for
+    # the live message to leave the queue, and for one more tick after it.
     bus = MessageBus()
-    seen = []
+    seen, live, ticks = asyncio.Event(), asyncio.Event(), []
 
     async def ticker(message):
+        ticks.append(True)
         await bus.publish(Message("tick/low", {}, priority="low"))   # always one queued
 
     async def watcher(message):
-        seen.append(message.topic)
+        seen.set()
+
+    async def counter(message):
+        live.set()
 
     bus.subscribe("tick/low", ticker)
     subscription = bus.subscribe("state/*", watcher)
+    bus.subscribe("state/*", counter)
     await bus.start()
     await bus.publish(Message("tick/low", {}, priority="low"))
     for n in range(50):
+        seen.clear()
+        live.clear()
         topic = f"state/t{n}"
         await bus.publish(Message(topic, {}), retain=True)
         await bus.replay_retained(subscription)
-        await eventually(lambda: seen.count(topic) >= 1)
+        await asyncio.wait_for(seen.wait(), 2)
+        await asyncio.wait_for(live.wait(), 2)
+        before = len(ticks)
+        await eventually(lambda: len(ticks) > before)   # the bus is busy, never idle
         bus.clear_retained(topic)
     floors = sum(len(f) for f in bus._floors.values())
     await bus.stop()
 
-    assert floors <= 2
+    assert floors <= 1

@@ -44,6 +44,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Deque, Dict, List, Optional, Tuple
 
+from ._eager import refuse_eager_tasks
 from ._ownership import cancel_once
 from .errors import BusNotRunningError, UnknownTopicError
 from .message import Message, Priority
@@ -177,6 +178,13 @@ class MessageBus:
         # value it was last replayed: older queued messages on that topic
         # are not delivered to it afterwards.
         self._floors: Dict[Subscription, Dict[str, int]] = {}
+        # Per topic, and per priority within it, the sequence numbers of its
+        # queued messages, oldest first. A floor only ever filters messages on
+        # its own topic, so this is what says when one can be let go: the
+        # oldest queued message of the whole bus is the wrong question, since
+        # one low-priority message starved by busier traffic would pin every
+        # floor behind it (sixth review).
+        self._queued_seqs: Dict[str, Dict[Priority, Deque[int]]] = {}
         self._retained_seq: Dict[str, int] = {}
         self._seq = 0
         self._subscriptions: List[Subscription] = []
@@ -336,6 +344,9 @@ class MessageBus:
 
         self._seq += 1
         queue.append((message, self._clock(), self._seq))
+        self._queued_seqs.setdefault(message.topic, {}).setdefault(
+            message.priority, deque()
+        ).append(self._seq)
         # Retain only what the bus accepted: a message that was turned away at
         # the door must not become the remembered truth.
         if retain:
@@ -371,7 +382,12 @@ class MessageBus:
         return self._task is not None and not self._task.done()
 
     async def start(self) -> None:
-        """Start delivering. Messages published earlier are waiting in the queue."""
+        """Start delivering. Messages published earlier are waiting in the queue.
+
+        Raises FrameworkError on an event loop with an eager task factory,
+        which 0.1.0 does not support (README, "Known limitations").
+        """
+        refuse_eager_tasks("MessageBus.start()")
         if self.running:
             return
         # Fresh events for this event loop, so a bus built outside the loop
@@ -394,9 +410,16 @@ class MessageBus:
         One that ignores cancellation is left running, logged, and counted in
         ``stats()["late_handlers"]``: Python offers no way to force it.
 
-        Called from a handler, it stops the bus and cancels that handler with
-        the rest, so the call raises ``CancelledError`` in it. To shut down on a
-        message, hand the stop to a task of your own and return.
+        Called from a handler without ``drain``, it stops the bus and cancels
+        that handler with the rest, so the call raises ``CancelledError`` in
+        it. With ``drain=True`` it is worse: ``drain()`` waits for the bus to
+        fall idle, and the bus is not idle while that very handler runs, so
+        the call waits for itself until something outside stops the bus (or
+        ``handler_timeout``, if set, cancels the handler). Either way, to shut
+        down on a message, hand the stop to a task of your own and return.
+
+        Raises FrameworkError on an event loop with an eager task factory,
+        which 0.1.0 does not support (README, "Known limitations").
         """
         dispatcher = self._task
         if drain and self.running:
@@ -485,31 +508,52 @@ class MessageBus:
     # Internals
     # ------------------------------------------------------------------
 
+    def _oldest_queued(self, topic: str) -> Optional[int]:
+        """The sequence number of the oldest message queued on ``topic``, if any."""
+        by_priority = self._queued_seqs.get(topic)
+        if not by_priority:
+            return None
+        return min(seqs[0] for seqs in by_priority.values())
+
     def _prune_floors(self) -> None:
         """Forget floors no queued message can fall below.
 
-        Each queue is first in, first out by acceptance, so its head is its
-        oldest message; a floor older than every head can never filter
-        anything again. This keeps floors bounded under continuous traffic,
-        not only when the bus falls idle.
+        A floor filters only messages on its own topic, so it is needed only
+        while a message on that topic, no newer than the floor, is still
+        queued. Asked per topic, this keeps floors bounded under continuous
+        traffic, not only when the bus falls idle, and however long some
+        unrelated message waits.
         """
-        heads = [queue[0][2] for queue in self._queues.values() if queue]
-        if not heads:
-            self._floors.clear()
-            return
-        oldest = min(heads)
         for subscription in list(self._floors):
             floors = self._floors[subscription]
-            for topic in [t for t, seq in floors.items() if seq < oldest]:
+            for topic in [t for t, seq in floors.items() if not self._below(t, seq)]:
                 del floors[topic]
             if not floors:
                 del self._floors[subscription]
+
+    def _below(self, topic: str, floor: int) -> bool:
+        oldest = self._oldest_queued(topic)
+        return oldest is not None and oldest <= floor
 
     def _pop_next(self) -> Optional[Tuple[Message, float, int]]:
         for priority in _DRAIN_ORDER:
             queue = self._queues[priority]
             if queue:
-                return queue.popleft()
+                item = queue.popleft()
+                message, _, seq = item
+                # A queue is first in, first out, so the message leaving it is
+                # also the oldest of its topic at its priority.
+                by_priority = self._queued_seqs[message.topic]
+                seqs = by_priority[priority]
+                if seqs.popleft() != seq:
+                    raise RuntimeError(
+                        f"bus bookkeeping out of step on {message.topic!r}: please report this"
+                    )
+                if not seqs:
+                    del by_priority[priority]
+                    if not by_priority:
+                        del self._queued_seqs[message.topic]
+                return item
         return None
 
     async def _run(self) -> None:

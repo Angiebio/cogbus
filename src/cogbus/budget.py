@@ -25,7 +25,7 @@ import logging
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -250,24 +250,35 @@ class ResourceBudget:
         baseline = ledger.state
         ledger.spent += max(0, units)
         ledger.state = ledger.classify()
+        state = ledger.state
 
+        # Every announcement is decided, contents and all, before the first
+        # await. The sink may be slow, and another report may change the
+        # ledger meanwhile: compared after the await, this call would claim
+        # that report's transition as its own too (sixth review).
+        events: List[Dict[str, Any]] = []
         recovered, ledger.recovered_from = ledger.recovered_from, None
         if recovered is not None:
-            await self._emit(ledger, "window_rolled", recovered)
-        if ledger.state is not baseline:
-            kind = "exhausted" if ledger.state is BudgetState.SUSPENDED else "state_change"
-            await self._emit(ledger, kind, baseline)
-        return ledger.state
+            events.append(self._event(ledger, "window_rolled", recovered))
+        if state is not baseline:
+            kind = "exhausted" if state is BudgetState.SUSPENDED else "state_change"
+            events.append(self._event(ledger, kind, baseline))
+        for event in events:
+            await self._emit(ledger.name, event)
+        return state
 
-    async def _emit(self, ledger: BudgetLedger, kind: str, prior: BudgetState) -> None:
-        if ledger.state is BudgetState.SUSPENDED:
-            logger.warning("budget exhausted for %r: suspended until the window rolls", ledger.name)
+    @staticmethod
+    def _event(ledger: BudgetLedger, kind: str, prior: BudgetState) -> Dict[str, Any]:
+        return {"event": kind, "prior_state": prior.value, **ledger.to_dict()}
+
+    async def _emit(self, name: str, event: Dict[str, Any]) -> None:
+        if event["state"] == BudgetState.SUSPENDED.value:
+            logger.warning("budget exhausted for %r: suspended until the window rolls", name)
         if self.on_event is None:
             return
-        event = {"event": kind, "prior_state": prior.value, **ledger.to_dict()}
         try:
             await self.on_event(event)
         except Exception:
             # Telemetry about the budget must not crash the loop the budget
             # exists to protect. Loud, and then on with the work.
-            logger.error("budget event sink failed for %r", ledger.name, exc_info=True)
+            logger.error("budget event sink failed for %r", name, exc_info=True)

@@ -43,7 +43,9 @@ import sys
 import time
 from collections import Counter, deque
 
-from cogbus import LoopNode, LoopSupervisor, Message, MessageBus, NodeState, NodeStateError, SensorNode
+from cogbus import (
+    LoopNode, LoopSupervisor, Message, MessageBus, NodeRegistry, NodeState, NodeStateError, SensorNode,
+)
 
 LIFECYCLE_TIMEOUT = 0.4         # the supervisor's deadline, in virtual seconds
 SUPERVISOR_STOP_WAIT = 1.0      # what supervisor.stop() allows for cleanup
@@ -187,6 +189,13 @@ OTHER_CALLS = (
 )
 
 
+# The registry's calls (added 14 DEC 2026). They come from a random stream of
+# their own and go at the end of the script, so the calls above, and every
+# replay line printed before they existed (``--keep`` names calls by number),
+# are exactly what they were.
+REGISTRY_CALLS = ("start_all", "start_all", "stop_all", "stop_all", "leave", "join", "swap")
+
+
 def write_script(seed):
     """The calls of one run: (when, what, node number, give up after or None)."""
     rng = random.Random(f"{seed}/script")
@@ -199,6 +208,14 @@ def write_script(seed):
         if what in ("start", "stop", "fail", "unsupervise", "bus stop", "bus drain") and rng.random() < 0.3:
             patience = rng.choice((0.0, 0.01, 0.1, 0.3)) * rng.random()
         calls.append((rng.random() * horizon, what, rng.randrange(nodes), patience))
+    more = random.Random(f"{seed}/registry")
+    if more.random() < 0.5:
+        for _ in range(more.randint(1, 5)):
+            what = more.choice(REGISTRY_CALLS)
+            patience = None
+            if what in ("start_all", "stop_all") and more.random() < 0.2:
+                patience = more.choice((0.0, 0.01, 0.1, 0.3)) * more.random()
+            calls.append((more.random() * horizon, what, more.randrange(nodes), patience))
     return nodes, calls
 
 
@@ -250,6 +267,11 @@ class Watched:
         self.ended_by_supervisor = False
         self.ran = False                # this life got as far as RUNNING
         self.handlers = Counter()       # life -> handlers running that honour cancellation
+        self.begun_by = None            # the task whose start() began this life
+        # The owner's last word to this node: (when, "start" or "stop", from).
+        # "From" is "direct", or the number of a registry call, whose word is
+        # given to every node registered at the moment it is called.
+        self.last_word = (0, None, None)
 
 
 _loops = []             # the one loop, once somebody has needed it
@@ -304,6 +326,12 @@ class World:
             )
             self.supervisor.register(w.node, **w.thresholds)
         self.supervised = rng.random() < 0.85
+        self.registry = NodeRegistry()
+        for w in self.watched:
+            self.registry.register(w.node)
+        self.words = 0                  # owner's words given so far, to number them
+        self.bulk = {}                  # task -> (number, kind) of a registry call
+        self.plans = {}                 # registry call number -> the nodes it spoke to
         self.hook_count = Counter()
         self.callers = {}               # task -> ("owner" or "inside", what)
         self.loop.set_exception_handler(self.loop_complaint)
@@ -356,6 +384,7 @@ class World:
             if w.stop_called:
                 self.broken("stop overridden", f"{w.name} was restarted after a stop was called")
         w.life += 1
+        w.begun_by = asyncio.current_task()
         w.life_ended, w.stop_called, w.ended_by_supervisor = False, False, False
         w.started_by_supervisor, w.ran, w.cut_short = by_supervisor, False, False
         life = w.life
@@ -512,6 +541,8 @@ class World:
             await self.bus.publish(Message(f"work/{self.watched[n].name}"))
         elif what in ("unsupervise", "bus stop", "bus drain"):
             await self.shut_down(number, what, patience)
+        elif what in ("start_all", "stop_all"):
+            await self.registry_call(number, what, patience)
         else:
             self.log("owner", f"#{number} {what} {self.watched[n].name}")
             try:
@@ -530,6 +561,21 @@ class World:
             self.supervisor.unregister(w.name)
         elif what == "register":
             self.supervisor.register(w.node, **w.thresholds)
+        elif what == "leave":
+            self.registry.unregister(w.name)
+        elif what == "join":
+            if w.name not in self.registry:
+                self.registry.register(w.node)
+        elif what == "swap":
+            # A new object of the same kind takes the name in the registry
+            # (not in the supervisor). The old one lives on, still the owner's
+            # to call; the new one is watched like any other.
+            fresh = Watched(w.name)
+            fresh.node = type(w.node)(self, fresh)
+            fresh.thresholds = w.thresholds
+            self.watched.append(fresh)
+            self.registry.unregister(w.name)
+            self.registry.register(fresh.node)
         elif what == "bus start":
             self.bus_told_to_stop = False
             self.bus_calls += 1
@@ -538,31 +584,43 @@ class World:
             finally:
                 self.bus_calls -= 1
 
+    def give_word(self, w, kind, source):
+        self.words += 1
+        w.last_word = (self.words, kind, source)
+
+    def call_begins(self, w, what):
+        """What an owner's start, stop or fail implies, from its first step."""
+        if what == "start":
+            w.held_stopped, w.told_to_stop = False, False
+            w.starts_in_flight += 1
+        else:
+            w.ends_in_flight += 1
+            w.ended_this_step = True
+        if what == "stop":
+            w.owner_stops += 1
+            w.stop_called = True
+            w.told_to_stop = w.starts_in_flight == 0
+
+    def call_ends(self, w, what):
+        if what == "start":
+            w.starts_in_flight -= 1
+        else:
+            w.ends_in_flight -= 1
+
     async def owner_call(self, number, what, w, patience):
-        lives_before, stops_before = w.life, w.owner_stops
-        runs_before = w.runs - (w.state is NodeState.RUNNING)
+        before = (w.life, w.owner_stops, w.runs - (w.state is NodeState.RUNNING))
 
         async def make_the_call():
             # A call exists from its first step: a task cancelled before that
             # never called anything.
             self.log("owner", f"#{number} calls {w.name}.{what}()")
-            if what == "start":
-                w.held_stopped, w.told_to_stop = False, False
-                w.starts_in_flight += 1
-            else:
-                w.ends_in_flight += 1
-                w.ended_this_step = True
-            if what == "stop":
-                w.owner_stops += 1
-                w.stop_called = True
-                w.told_to_stop = w.starts_in_flight == 0
+            if what != "fail":
+                self.give_word(w, what, "direct")
+            self.call_begins(w, what)
             try:
                 await (w.node.fail("told to") if what == "fail" else getattr(w.node, what)())
             finally:
-                if what == "start":
-                    w.starts_in_flight -= 1
-                else:
-                    w.ends_in_flight -= 1
+                self.call_ends(w, what)
 
         call = asyncio.create_task(make_the_call(), name=f"call-{number}")
         self.callers[call] = ("owner", what)
@@ -573,14 +631,18 @@ class World:
                             "nobody had cancelled it")
             self.log("owner", f"#{number} {w.name}.{what}() was given up")
             return
-        error = call.exception()
+        self.judge_call(f"#{number} {w.name}.{what}()", w, what, call.exception(), before)
+
+    def judge_call(self, label, w, what, error, before):
+        """The promises an owner's call has to keep, judged when it returns."""
+        lives_before, stops_before, runs_before = before
         said_so = isinstance(error, NodeStateError) and "cleanup cancelled" in str(error)
         if error is not None and not isinstance(error, HookError) and not said_so:
             self.broken("unexpected error", f"{w.name}.{what}() raised {error!r}")
         if what == "stop" and w.cut_short and w.life == lives_before and not said_so:
             self.broken("stop cancelled", f"{w.name}: the cleanup a stop() was relying on was cut "
                         "short, and the stop did not say so")
-        self.log("owner", f"#{number} {w.name}.{what}() " + ("returns" if error is None else "raises"))
+        self.log("owner", f"{label} " + ("returns" if error is None else "raises"))
         if what == "start" and error is None and w.owner_stops == stops_before:
             if w.life == lives_before and w.runs == runs_before:
                 self.broken("start did nothing", f"{w.name}.start() returned without starting "
@@ -596,6 +658,76 @@ class World:
             if (w.hook is not None or w.open) and not cut:
                 self.broken("stop returned early", f"{w.name}.stop() returned, and the node is not closed")
             w.held_stopped = True
+
+    # -- the registry's calls -------------------------------------------------
+
+    async def registry_call(self, number, what, patience):
+        """start_all or stop_all: a word to every registered node, given now."""
+
+        async def make_the_call():
+            self.log("owner", f"#{number} {what}")
+            members = [w for w in self.watched if self.registry.get(w.name) is w.node]
+            self.plans[number] = members
+            for w in members:
+                self.give_word(w, "start" if what == "start_all" else "stop", number)
+            await getattr(self.registry, what)()
+
+        call = asyncio.create_task(make_the_call(), name=f"call-{number}")
+        self.callers[call] = ("owner", what)
+        self.bulk[call] = (number, what)
+        gave_up = await self.see_through(call, patience, f"#{number} {what}")
+        if call.cancelled():
+            if not gave_up:
+                self.broken("cancelled for nothing", f"{what} raised CancelledError, and nobody "
+                            "had cancelled it")
+            self.log("owner", f"#{number} {what} was given up")
+            return
+        error = call.exception()
+        if error is not None and not isinstance(error, HookError):
+            self.broken("unexpected error", f"{what} raised {error!r}")
+        self.log("owner", f"#{number} {what} " + ("returns" if error is None else "raises"))
+
+    async def reaching(self, w, what, call):
+        """A node's own start() or stop(): if a registry call is making it,
+        judge it as that call reaching this node, and as an owner's call."""
+        task = asyncio.current_task()
+        bulk, who = self.bulk.get(task), self.callers.get(task)
+        if bulk is None or (who is not None and who[0] == "inside"):
+            return await call()
+        number, kind = bulk
+        self.log("owner", f"#{number} {kind} reaches {w.name}.{what}()")
+        if w not in self.plans[number]:
+            self.broken("not a member", f"{kind} #{number} reached {w.name}, which was not "
+                        "registered when it was called")
+        if self.registry.get(w.name) is not w.node:
+            self.broken("not a member", f"{kind} #{number} reached {w.name} after it had left "
+                        "the registry")
+        _, latest, source = w.last_word
+        if kind == "start_all" and what == "stop":
+            # The undo of a failed start_all: only a life that call began, and
+            # never after a newer start was given to the node.
+            if w.begun_by is not task:
+                self.broken("undo overreached", f"start_all #{number} stopped {w.name}, whose "
+                            "life it had not begun")
+            if latest == "start" and source != number:
+                self.broken("undo overreached", f"start_all #{number} undid {w.name} after a later "
+                            f"start (from {source})")
+        elif latest != ("start" if kind == "start_all" else "stop"):
+            self.broken("last word overridden", f"{kind} #{number} reached {w.name} after a later "
+                        f"{latest} (from {source})")
+        before = (w.life, w.owner_stops, w.runs - (w.state is NodeState.RUNNING))
+        self.call_begins(w, what)
+        try:
+            await call()
+        except asyncio.CancelledError:
+            self.call_ends(w, what)
+            raise
+        except BaseException as error:
+            self.call_ends(w, what)
+            self.judge_call(f"#{number} {kind} -> {w.name}.{what}()", w, what, error, before)
+            raise
+        self.call_ends(w, what)
+        self.judge_call(f"#{number} {kind} -> {w.name}.{what}()", w, what, None, before)
 
     async def see_through(self, call, patience, name):
         """Wait for a call, or give up on it after ``patience``. True if given up."""
@@ -787,6 +919,12 @@ class Scripted:
         self.SUBSCRIBES_TO = [f"work/{watched.name}"]
         super().__init__(world.bus, name=watched.name)
         self.world, self.watched = world, watched
+
+    async def start(self):
+        await self.world.reaching(self.watched, "start", super().start)
+
+    async def stop(self):
+        await self.world.reaching(self.watched, "stop", super().stop)
 
     async def on_start(self):
         await self.world.on_start(self.watched)

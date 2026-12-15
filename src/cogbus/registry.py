@@ -9,13 +9,14 @@ anybody actually listening to this, and is anybody actually saying it?
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .errors import DuplicateNodeError
-from .node import BaseNode, NodeType
+from .node import BaseNode, NodeType, _Lifetime
 from .topics import TopicRegistry, overlaps
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ class NodeRegistry:
         self.topics = topics
         self._nodes: Dict[str, BaseNode] = {}
         self._started_at: Optional[float] = None
+        self._calls = 0             # start_all and stop_all calls so far, numbered
+        self._last_start_all = 0    # the number of the latest start_all
 
     # ------------------------------------------------------------------
     # Registration
@@ -95,40 +98,122 @@ class NodeRegistry:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    # A bulk call is a word to every node registered when it is called, given
+    # at that moment, as if the owner had called start() or stop() on each one
+    # then. It reaches the nodes one at a time, with awaits in between, and the
+    # world moves on in those awaits: so before each node it asks again whether
+    # its word is still the last one (DESIGN-NOTES, section 5c).
+    #
+    # Practically: each call takes a number. start_all gives way to any later
+    # bulk call, stop_all only to a later start_all (two stops agree, so both
+    # carry on and both return with everything stopped). A node the owner has
+    # spoken to directly since the call, or that has left the registry, is
+    # skipped. And the undo of a failed start_all touches only the lives that
+    # call opened, while nobody has said anything newer.
+
+    def _ours(self, node: BaseNode) -> bool:
+        """Still registered, as this very object (not unregistered or replaced)."""
+        return self._nodes.get(node.name) is node
+
     async def start_all(self) -> None:
         """Start every node: stores, then loops, then sensors.
 
-        If one fails to start, the ones already started are stopped again and
-        the error is raised. All or nothing beats a system that is half awake.
+        If one fails to start, the lives this call opened are closed again
+        and the error is raised. All or nothing beats a system that is half
+        awake. (Nodes that were already running are not this call's to undo.)
+
+        The owner's last word wins here too. The call speaks to the nodes
+        registered when it is made. A later ``start_all`` or ``stop_all``
+        overtakes it: it stops at the node it is on, undoes nothing, and
+        returns, leaving the rest to the later call. A node stopped by hand,
+        or unregistered, after the call was made is left alone.
         """
-        started: List[BaseNode] = []
+        self._calls += 1
+        mine = self._calls
+        self._last_start_all = mine
+        # The word is given now: what each node had heard from its owner at
+        # this moment is the baseline every later question is asked against.
+        plan = [
+            (node, node._starts, node._stops)
+            for node_type in START_ORDER
+            for node in self.by_type(node_type)
+        ]
+        opened: List[Tuple[BaseNode, _Lifetime, int, int]] = []
         try:
-            for node_type in START_ORDER:
-                for node in self.by_type(node_type):
-                    await node.start()
-                    started.append(node)
+            for node, starts, stops in plan:
+                # Asked afresh before every node: the await before it may have
+                # changed any of this.
+                if self._calls != mine:
+                    logger.info("registry: start_all overtaken by a later call; it stops here")
+                    return
+                if not self._ours(node) or node._stops != stops:
+                    continue
+                before = node._life
+                await node.start()
+                # Read in the step start() returned in, so nothing came between.
+                life = node._life
+                if life is not before and life.opener is asyncio.current_task():
+                    # Ours to undo only while ours is the one start the node
+                    # has been given since this call (another, even one that
+                    # waited behind ours and found the node running, is newer).
+                    opened.append((node, life, starts + 1, stops))
         except BaseException:
-            for node in reversed(started):
-                try:
-                    await node.stop()
-                except Exception:
-                    logger.error(
-                        "registry: %r failed to stop during rollback", node.name, exc_info=True
-                    )
+            await self._undo(mine, opened)
             raise
-        self._started_at = time.time()
+        if self._calls == mine:
+            self._started_at = time.time()
+
+    async def _undo(
+        self, mine: int, opened: List[Tuple[BaseNode, _Lifetime, int, int]]
+    ) -> None:
+        """Close the lives a failed start_all opened, newest first, while its
+        word is still the last one about each of them: the node has heard no
+        start but this call's own, and no stop, since the call was made."""
+        for node, life, starts, stops in reversed(opened):
+            if self._calls != mine:
+                logger.info("registry: rollback abandoned; a later call has the last word")
+                return
+            if not (
+                self._ours(node)
+                and node._life is life
+                and node._starts == starts
+                and node._stops == stops
+            ):
+                continue        # moved on, or spoken to since: not ours to undo
+            try:
+                await node.stop()
+            except Exception:
+                logger.error(
+                    "registry: %r failed to stop during rollback", node.name, exc_info=True
+                )
 
     async def stop_all(self) -> None:
         """Stop every node in reverse order: sensors, then loops, then stores.
 
         One node failing to stop does not prevent the others from stopping.
+
+        The call speaks to the nodes registered when it is made. A later
+        ``start_all`` overtakes it (it returns where it is); a later
+        ``stop_all`` agrees with it, and both go on to the end. A node started
+        by hand, or unregistered, after the call was made is left alone.
         """
-        for node_type in reversed(START_ORDER):
-            for node in reversed(self.by_type(node_type)):
-                try:
-                    await node.stop()
-                except Exception:
-                    logger.error("registry: %r failed to stop", node.name, exc_info=True)
+        self._calls += 1
+        mine = self._calls
+        plan = [
+            (node, node._starts)
+            for node_type in reversed(START_ORDER)
+            for node in reversed(self.by_type(node_type))
+        ]
+        for node, starts in plan:
+            if self._last_start_all > mine:
+                logger.info("registry: stop_all overtaken by a later start_all; it stops here")
+                return
+            if not self._ours(node) or node._starts != starts:
+                continue
+            try:
+                await node.stop()
+            except Exception:
+                logger.error("registry: %r failed to stop", node.name, exc_info=True)
 
     # ------------------------------------------------------------------
     # The map

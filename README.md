@@ -175,11 +175,38 @@ including where the alternatives are simply better.
   process or interrupt code that blocks the event loop without awaiting.
 - **Young code.** The design has months of use inside the lab's own system;
   none of this standalone code has production use. It is a port, not a copy,
-  and it is new; treat it as experimental. It has been tested on Python 3.13
-  on Windows; the CI matrix (3.11 to 3.14 on Linux, macOS and Windows) is
-  written and has not run yet.
+  and it is new; treat it as experimental. It has been tested on Python
+  3.11, 3.12 and 3.13 on Windows; the CI matrix (3.11 to 3.14 on Linux, macOS
+  and Windows) is written and has not run yet.
 
 [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) explains each limit and why it is there.
+
+## Known limitations in 0.1.0
+
+Six independent reviews looked for concurrency and lifecycle defects before
+release. These are what is still open, on purpose and in writing
+(docs/DESIGN-NOTES.md, section 14, has the detail):
+
+- **Eager task factories are refused.** On Python 3.12 and later, a loop using
+  `asyncio.eager_task_factory` (or any factory that runs a task before
+  `create_task` returns) makes `MessageBus.start()`, `BaseNode.start()`,
+  `LoopSupervisor.start()` and `check_once()` raise `FrameworkError`.
+- **Shutting down from a handler:** hand the stop to a task of your own and
+  return. `bus.stop()` from a handler cancels that handler, and
+  `bus.stop(drain=True)` from a handler waits for itself.
+- **Stop the nodes after the supervisor.** `supervisor.stop()` cannot hold
+  back a restart whose `on_start` swallows the cancellation; that node can be
+  left running.
+- **A cleanup has no deadline unless it is a supervisor's.** A node whose
+  `on_stop` never returns holds up every later `start()` and `stop()` of it.
+- **Bulk registry calls give way to later ones.** An overtaken `start_all`
+  returns before the later call has finished; a supervisor may restart a
+  crashed node that a `stop_all` has not reached yet (it is stopped when the
+  `stop_all` gets there).
+- **The interleaving hunter** (`tests/interleavings.py`) does not cover hooks
+  that never finish, budgets, retained-replay ordering beyond a few messages,
+  node replacement in the supervisor, nested nodes, eager execution, or real
+  I/O. Each has unit tests, not interleavings.
 
 ## Documentation
 

@@ -126,6 +126,11 @@ practice. (Section 12 says what has been used, and what has not.)
   shown. Other topics are untouched. A replay already pending for the same
   subscription and topic is updated, not queued twice, and pending replays are
   dropped when the subscription is removed.
+- The bus remembers that floor (subscription, topic, sequence number) only
+  while a message on that same topic, no newer than the floor, is still
+  queued. It asks per topic: a low-priority message left waiting behind
+  steady high-priority traffic does not hold every other topic's floors
+  (sixth review), and an idle bus forgets them all.
 - `subscribe_with_retained` does not wait for the handler, so it cannot be
   cancelled half way and leave a subscription the caller never received. To
   wait until the replay has been delivered, call `bus.drain()`.
@@ -228,9 +233,12 @@ between them. The first two say who; the last two say when.
    cleanup a `stop()` is waiting on, or an `on_start` a `stop()` is waiting to
    follow, and no supervisor restarts the node afterwards. That includes a
    cleanup the supervisor began (a take-down, or a crash) that an owner's
-   `stop()` has since taken over. One case is a tie, decided in the deadline's
-   favour: a `stop()` that arrives in the step just after the deadline cut a
-   cleanup short cannot save it, and raises `NodeStateError` to say so.
+   `stop()` has since taken over. One case goes the deadline's way, because it
+   got there first: once the deadline has cancelled a FAILED node's cleanup, a
+   `stop()` called while that cancelled cleanup is still finishing cannot save
+   it, and raises `NodeStateError` to say so; a `stop()` called after it has
+   ended returns normally, and the unfinished cleanup is recorded in
+   `stats.last_error`. (Also in `BaseNode.stop()`'s own documentation.)
 
 What the rules cost, written down rather than worked around:
 
@@ -255,11 +263,61 @@ What the rules cost, written down rather than worked around:
   supervisor from outside any node's hooks, or their tasks will count as part
   of that node's life; and a coroutine sent in from another thread, or a task
   the owner created and lends to node code, acts as the owner.
-- `bus.stop()` called from a handler cancels that handler with the rest. To
-  shut down on a message, hand the stop to a task of your own and return.
+- `bus.stop()` called from a handler cancels that handler with the rest.
+  `bus.stop(drain=True)` called from a handler is worse: `drain()` waits for
+  the bus to fall idle, which it cannot do while that handler runs, so it
+  waits until something outside stops the bus. To shut down on a message,
+  hand the stop to a task of your own and return.
+- The supervisor's restart is cancelled by `supervisor.stop()`, but an
+  `on_start` that catches that cancellation and returns finishes the restart:
+  the node can be RUNNING after `supervisor.stop()` returns. Stop the nodes
+  after the supervisor, as a shutdown should anyway.
 
 `tests/interleavings.py` checks these rules, and the promises of section 5a,
 after every step of thousands of random interleavings; see CONTRIBUTING.md.
+
+## 5c. Bulk calls: the registry
+
+`NodeRegistry.start_all()` and `stop_all()` reach their nodes one at a time,
+with awaits in between, so they are exactly the kind of call section 5b
+warns about: a decision (which nodes, which lives) carried across awaits. The
+sixth review found three ways that went wrong (a later `stop_all` overridden
+by an earlier `start_all` that carried on; a failed `start_all` undoing a life
+the owner had opened since; a node started after it had been unregistered).
+They follow the same rules as a single node:
+
+1. **A bulk call is a word to every node registered when it is called,**
+   given at that moment, as if the owner had called `start()` or `stop()` on
+   each one then. It reaches the nodes later, in order, but its word is no
+   newer than the moment it was made.
+2. **The owner's last word wins, whoever spoke it.** A word given to one
+   node after a bulk call (a direct `stop()` after `start_all`, a direct
+   `start()` after `stop_all`) is newer, and the bulk call skips that node. A
+   later bulk call overtakes an earlier one: `start_all` gives way to any
+   later `start_all` or `stop_all`, and `stop_all` to a later `start_all`;
+   the overtaken call stops at the node it is on, undoes nothing, and
+   returns. Two `stop_all` calls agree, so both carry on, and both return
+   with everything stopped.
+3. **It acts only on members.** Before each node it asks again whether that
+   node is still registered, as the same object. A node unregistered or
+   replaced since the call is left alone; one registered after it is not part
+   of it.
+4. **A failed `start_all` undoes only what it did.** It closes the lives its
+   own task opened, newest first, and only while nobody has said anything
+   newer to that node or to the registry. A node that was already running, or
+   that its owner or another call has restarted since, is not its to undo.
+
+What these rules cost: an overtaken `start_all` returns before the later call
+has finished, so wait for the latest call to know the outcome. A supervisor
+may restart a crashed node that a `stop_all` has not reached yet (the word is
+given at the call, but the node hears it when its turn comes); the
+`stop_all` then stops it. And a node that crashed during a failed
+`start_all` and was restarted by a supervisor is left to the supervisor.
+
+`tests/interleavings.py` drives `start_all`, `stop_all`, `unregister` and
+`register` among its other calls and checks these four rules at the moment
+each bulk call reaches a node; `tests/test_registry_lifetimes.py` pins the
+review's three sequences and their neighbours.
 
 ## 6. Supervision
 
@@ -424,9 +482,9 @@ be said from the code:
 - The design has months of use inside the lab's own system; none of this
   standalone code has production use. Treat this release as experimental.
 - Declared for Python 3.11 and newer (3.10 reached end of life in October
-  2026). Tested so far on Python 3.13 on Windows only. The CI file covers
-  3.11 to 3.14 on Linux, macOS and Windows, adds a
-  smoke test of the built wheel, and has not yet run. No type checker has been
+  2026). Tested so far on Python 3.11, 3.12 and 3.13 on Windows only. The
+  CI file covers 3.11 to 3.14 on Linux, macOS and Windows, adds a smoke test
+  of the built wheel, and has not yet run. No type checker has been
   run over the package yet either, although it ships a `py.typed` marker.
 - This is a 0.x release. Names and behaviour may change before 1.0, and
   CHANGELOG.md will say when they do.
@@ -446,15 +504,51 @@ Not promises. Roughly in the order we think they matter:
 
 ## 14. Known limitations
 
-Five independent reviews of this package looked for concurrency, lifecycle
+Six independent reviews of this package looked for concurrency, lifecycle
 and cleanup defects before release. The fourth found that the latest of them
-shared one cause, and the fifth that the rule written then covered tasks but
-not lifetimes; section 5b now covers both, and `tests/interleavings.py` looks
-for what no reviewer thought of. Every reported reproduction is a regression
-test (`tests/test_interactions.py`, `tests/test_validation.py`,
-`tests/test_review_pass2.py` to `tests/test_review_pass4.py` and
-`tests/test_lifetimes.py`), and CHANGELOG.md lists them. The findings that were not fixed, and the limits
-the fixes leave, are these:
+shared one cause, the fifth that the rule written then covered tasks but not
+lifetimes, and the sixth that the registry's bulk calls had not been brought
+under it; sections 5b and 5c now cover all three, and `tests/interleavings.py`
+looks for what no reviewer thought of. Every reported reproduction is a
+regression test (`tests/test_interactions.py`, `tests/test_validation.py`,
+`tests/test_review_pass2.py` to `tests/test_review_pass4.py`,
+`tests/test_lifetimes.py`, `tests/test_registry_lifetimes.py` and
+`tests/test_review_pass6.py`), and CHANGELOG.md lists them. The findings that
+were not fixed, and the limits the fixes leave, are these:
+
+- **Eager task factories are not supported, and are refused.** On Python 3.12
+  and later, an event loop with `asyncio.eager_task_factory` (or any factory
+  that runs a task before `create_task` returns) makes `MessageBus.start()`,
+  `BaseNode.start()`, `LoopSupervisor.start()` and `check_once()` raise
+  `FrameworkError`. The lifecycle code relies on a new task not running
+  before the function that made it has recorded it (section 5b); under eager
+  execution user code runs in the middle of those functions, and the sixth
+  review showed a health pass crashing and a bus staying up after a handler
+  stopped it. Supporting it means making each of the seven places that create
+  a task safe, and teaching the hunter to start tasks eagerly so that the fix
+  is shown, not assumed. Not in 0.1.0.
+- **What the hunter does not cover.** `tests/interleavings.py` drives a few
+  nodes through random lifecycle, supervisor, bus and registry calls on an
+  event loop it controls. It does not cover: hooks that never finish (its
+  hooks pause for bounded times, so a missing deadline shows only as slowness,
+  not as a broken promise; the sixth review's undo-without-a-deadline was
+  found by hand); budgets; retained replays and their ordering beyond the
+  handful of messages the scripts publish; replacing a node object in the
+  supervisor (it swaps objects only in the registry); nested nodes; eager task
+  execution, real I/O or the platform's own event loops (it runs its own
+  selector loop); and some of its checks run when a state changes, a call
+  returns or the run ends, rather than after every callback. A node's
+  publishing from inside its own life is allowed to be refused; the hunter
+  does not insist that a valid one succeeds. Unit tests cover each of these
+  areas, but not their interleavings.
+- **`bus.stop(drain=True)` from a handler waits for itself** until something
+  outside stops the bus or `handler_timeout` cancels the handler (section 5b).
+- **`supervisor.stop()` cannot hold back a restart whose `on_start` swallows
+  the cancellation**; the node can be RUNNING when it returns (section 5b).
+- **Bulk calls have the boundaries of section 5c**: an overtaken `start_all`
+  returns early; a supervisor may restart a crashed node a `stop_all` has not
+  reached yet; a node restarted by a supervisor during a failed `start_all`
+  is not undone.
 
 - **Late handlers are not capped.** A handler that outlives `handler_timeout`
   and ignores cancellation keeps running while later messages start new handler

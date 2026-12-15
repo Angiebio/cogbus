@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Coroutine, Deque, Dict, List, Optional, Set, Tuple
 
+from ._eager import refuse_eager_tasks
 from ._ownership import cancel_once
 from .budget import BudgetState, ResourceBudget
 from .bus import MessageBus
@@ -500,6 +501,7 @@ class LoopSupervisor:
         return self._task is not None and not self._task.done()
 
     async def start(self) -> None:
+        refuse_eager_tasks("LoopSupervisor.start()")
         if self.running:
             return
         self._stats.started_at = time.time()
@@ -508,12 +510,17 @@ class LoopSupervisor:
     async def stop(self) -> None:
         """Stop watching. Do this before stopping the nodes at shutdown.
 
-        A restart still in progress is cancelled (its node is left FAILED) and
-        waited for. A node's cleanup is never cancelled here: one that an errand
-        started, or that a deadline has already cancelled, is given the same
-        second to finish. What is still running after that is logged and left,
-        and the node's own ``stop()`` will wait for it. This happens whether or
-        not the background loop was ever started.
+        A restart still in progress is cancelled and waited for. That usually
+        leaves its node FAILED, but not always: an ``on_start`` that catches
+        the cancellation and returns finishes the restart, and the node can be
+        RUNNING when this returns. Stopping the nodes themselves afterwards,
+        as a shutdown should, covers both.
+
+        A node's cleanup is never cancelled here: one that an errand started,
+        or that a deadline has already cancelled, is given the same second to
+        finish. What is still running after that is logged and left, and the
+        node's own ``stop()`` will wait for it. This happens whether or not
+        the background loop was ever started.
         """
         monitor, self._task = self._task, None
         if monitor is not None and cancel_once(monitor):
@@ -558,7 +565,11 @@ class LoopSupervisor:
         of their own, so a node waiting out a five-minute backoff, or one
         whose on_start hangs, does not blind the supervisor to every other
         node. A watchman who dozes at one bedside guards nobody else.
+
+        Raises FrameworkError on an event loop with an eager task factory,
+        which 0.1.0 does not support (README, "Known limitations").
         """
+        refuse_eager_tasks("LoopSupervisor.check_once()")
         now = self._clock()
         # Everything up to the pause below is one step: each node is judged and
         # its errand launched with nothing able to change in between.
@@ -748,7 +759,12 @@ class LoopSupervisor:
         return True
 
     def _enforce_deadline(self, errand: _Errand, now: float) -> None:
-        if errand.timed_out or errand.task.done():
+        # Not "return once timed out": an on_start that swallows the deadline's
+        # cancellation and returns can still fail to subscribe, and then the
+        # undo of that start is a fresh cleanup task this errand waits on. It
+        # gets a deadline of its own, like every other hook (sixth review).
+        # Nothing is cancelled twice: cancel_once sees to that, task by task.
+        if errand.task.done():
             return
         if self._note_phase(errand, now) or now - errand.phase_since <= self._lifecycle_timeout:
             return
@@ -763,7 +779,7 @@ class LoopSupervisor:
             # errand is no longer the supervisor's to cut short.
             return
         errand.timed_out = True
-        cancel_once(errand.task)
+        cancel_once(errand.task)        # a no-op the second time, by design
         # Cancelling the errand alone would only end its waiting: a node's
         # cleanup is shielded from its callers. The deadline is meant for the
         # hook that hangs, so it reaches the cleanup too: of the errand's own

@@ -10,7 +10,7 @@ topic and bus framework that had lived inside the lab's own application since
 January 2026. It is a port and not a copy. The design has months of use inside
 the lab's own system; none of this standalone code has production use. This
 entry records how it differs from that original, which is not public, and what
-five independent reviews changed before release.
+six independent reviews changed before release.
 
 ### Added
 
@@ -259,8 +259,74 @@ that is already stopping, returns at once instead of waiting for itself;
 `start()` called from `on_start` raises `NodeStateError`; an `on_stop` that
 ends in a `CancelledError` nobody sent raises `NodeStateError` instead.
 
+### Changed after the sixth independent review (before release)
+
+The sixth review was a re-check of the fifth's fix. It reproduced both of the
+fifth's races 20 times of 20 on the code before that fix and none of 20 after,
+and found that the same discipline had not reached the registry. Pinned in
+`tests/test_registry_lifetimes.py` and `tests/test_review_pass6.py`:
+
+- **`NodeRegistry.start_all()` and `stop_all()` acted on decisions made before
+  their awaits.** A later `stop_all` was overridden by an earlier `start_all`
+  that carried on and started what `stop_all` had stopped; a failed
+  `start_all` undid a life its owner had opened since; a node was started after
+  it had been unregistered and stopped. Bulk calls now follow
+  docs/DESIGN-NOTES.md, section 5c: a bulk call is a word to every node
+  registered when it is called; the owner's last word wins, whether spoken to
+  one node or to all; a bulk call acts only on nodes still registered as the
+  same object; and a failed `start_all` undoes only the lives its own task
+  opened, while nobody has said anything newer. The hunter now drives
+  `start_all`, `stop_all`, `unregister`, `register` and node replacement, and
+  finds all three on the previous code without being told (259 of 4,000
+  seeds broken); on this code it found one more hole in the first draft of
+  the undo rule, now a test too.
+- **The undo of a timed-out restart had no deadline.** An `on_start` that
+  caught the deadline's cancellation and returned, then failed to subscribe,
+  left the supervisor waiting for ever on the `on_stop` that undid it, and the
+  node could not be restarted again. Every hook an errand waits on now gets its
+  own `lifecycle_timeout`, the undo included; nothing is cancelled twice.
+- **Retained-replay floors were pinned by unrelated traffic.** One
+  low-priority message waiting behind steady high-priority traffic kept every
+  topic's floor alive (200 floors for 200 cleared topics). Floors are now let go
+  per topic, as soon as nothing on that topic below the floor is queued. The
+  floor test that failed on Python 3.11 and 3.12 waits on events now, not on
+  timing.
+- **Eager task factories broke the framework's one-step boundaries**
+  (`check_once` crashed; a bus stopped by a handler stayed up). Not supported
+  in 0.1.0: `MessageBus.start()`, `BaseNode.start()`, `LoopSupervisor.start()`
+  and `check_once()` raise `FrameworkError` on a loop whose task factory runs
+  tasks eagerly. See "Known limitations".
+- **A budget transition could be announced twice** when two reports overlapped
+  a slow event sink. Each call now decides its announcements before it awaits.
+
+Also: `BaseNode.stop()` documents the one case the supervisor's deadline wins
+(a `stop()` that overlaps a cleanup the deadline has already cancelled raises
+`NodeStateError`; one that comes after that cleanup has ended returns normally,
+and `stats.last_error` records what was left undone); `bus.stop()` warns that
+`drain=True` from a handler waits for itself; `supervisor.stop()` no longer
+promises that a cancelled restart leaves its node FAILED.
+
+Behaviour that changed on purpose: `start_all` no longer stops nodes that were
+already running when it failed; an overtaken `start_all` or `stop_all` returns
+early (section 5c); eager task factories are refused.
+
 ### Known limitations
 
 In-process only; no persistence; no backpressure; sequential dispatch; late
 handlers are tracked but not capped. See docs/DESIGN-NOTES.md, sections 2
-and 14. Tested on Python 3.13 on Windows only so far.
+and 14, which also has these, left open at release:
+
+- Eager task factories (Python 3.12 and later) are refused, not supported.
+- `bus.stop(drain=True)` called from a handler waits for itself.
+- `supervisor.stop()` cannot hold back a restart whose `on_start` swallows
+  the cancellation; the node can be left RUNNING.
+- Bulk registry calls: an overtaken `start_all` returns before the later call
+  has finished; a supervisor may restart a crashed node that a `stop_all` has
+  not reached yet; a node restarted by a supervisor during a failed
+  `start_all` is not undone.
+- What the interleaving hunter does not cover: hooks that never finish,
+  budgets, retained-replay ordering beyond a few messages, node replacement in
+  the supervisor, nested nodes, eager execution, real I/O and the platform's
+  own event loops.
+
+Tested on Python 3.11, 3.12 and 3.13 on Windows only so far.

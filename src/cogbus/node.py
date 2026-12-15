@@ -57,6 +57,7 @@ from typing import (
     Any, Callable, ClassVar, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union,
 )
 
+from ._eager import refuse_eager_tasks
 from ._ownership import cancel_once
 from .bus import MessageBus, Subscription
 from .errors import FrameworkError, NodeStateError, UndeclaredPublishError
@@ -76,7 +77,7 @@ class _Lifetime:
 
     __slots__ = (
         "node", "ended", "over", "stop_asked", "asker", "in_hand", "helpers",
-        "subscriptions", "error",
+        "subscriptions", "error", "opener",
     )
 
     def __init__(self, node: "BaseNode") -> None:
@@ -97,6 +98,9 @@ class _Lifetime:
         self.asker: Optional["asyncio.Task[Any]"] = None
         self.subscriptions: List[Subscription] = []
         self.error: Optional[BaseException] = None      # how the cleanup went wrong
+        # The task whose start() began this life. A registry's start_all that
+        # fails undoes only the lives its own task opened (registry.py).
+        self.opener: Optional["asyncio.Task[Any]"] = None
 
 
 # Which lives the running code belongs to, at most one per node. Set around
@@ -244,7 +248,11 @@ class BaseNode(ABC):
         # The cleanup under way, if any. It is a task of its own, so it outlives
         # a cancelled caller, and every later start waits for it.
         self._cleanup: Optional["asyncio.Task[None]"] = None
-        self._stops = 0             # how many times its owner has called stop()
+        # How many times its owner has called stop() and start(). A registry's
+        # bulk call compares them with what they were when it was made: a
+        # word given to this node since is later than the bulk call's, and wins.
+        self._stops = 0
+        self._starts = 0
         self._changed: Optional["asyncio.Future[None]"] = None      # see _until
 
     # ------------------------------------------------------------------
@@ -329,14 +337,21 @@ class BaseNode(ABC):
         Called by the node's own work, it is a no-op while the node runs and
         raises otherwise: that work is part of the start or the stop it would
         be waiting for.
+
+        Raises FrameworkError on an event loop with an eager task factory,
+        which 0.1.0 does not support (README, "Known limitations").
         """
+        refuse_eager_tasks(f"node {self.name!r}: start()")
         stops = self._stops
         self._check_lifetime("start it")
-        if self._called_from_inside() and not self.running:
+        inside = self._called_from_inside()
+        if inside and not self.running:
             raise NodeStateError(
                 f"node {self.name!r}: start() was called by the node's own work while it is "
                 f"{self._state.value}; that work is part of what start() would wait for"
             )
+        if not inside:
+            self._starts += 1       # the owner's word, given now
 
         def settled() -> bool:
             self._check_lifetime("start it")
@@ -353,6 +368,7 @@ class BaseNode(ABC):
         task = asyncio.current_task()
         assert task is not None and self._between_lives
         self._life = life
+        life.opener = task
         self._become(NodeState.STARTING)
         life.in_hand[task] = None
         opened = False
@@ -408,6 +424,15 @@ class BaseNode(ABC):
         one still in ``on_start`` (which finishes, and is then closed).
 
         Raises what ``on_stop`` raised, to every stop that waited for it.
+
+        One exception to "settled when called", where a supervisor's deadline
+        got there first. If ``lifecycle_timeout`` has already cancelled a
+        FAILED node's cleanup, a stop called while that cancelled cleanup is
+        still finishing cannot save it, and raises ``NodeStateError`` to say
+        so; a stop called after it has ended returns normally, and the
+        unfinished cleanup is recorded in ``stats.last_error``. Either way the
+        node ends STOPPED, and whatever ``on_stop`` did not close may be open.
+
         Called by the node's own work (``on_start``, a handler of a node that
         is already stopping, or a task such code is waiting for), it records
         the stop and returns at once: the node may be waiting for you.
