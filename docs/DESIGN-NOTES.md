@@ -495,10 +495,11 @@ be said from the code:
 - The design has months of use inside the lab's own system; none of this
   standalone code has production use. Treat this release as experimental.
 - Declared for Python 3.11 and newer (3.10 reached end of life in October
-  2026). Tested so far on Python 3.11, 3.12 and 3.13 on Windows only. The
-  CI file covers 3.11 to 3.14 on Linux, macOS and Windows, adds a smoke test
-  of the built wheel, and has not yet run. No type checker has been
-  run over the package yet either, although it ships a `py.typed` marker.
+  2026). CI runs the suite on Python 3.11, 3.12, 3.13 and 3.14 on Linux,
+  macOS and Windows, and smoke-tests the built wheel in a clean virtual
+  environment. All twelve jobs passed on the first public push (15 December
+  2026). No type checker has been run over the package yet, although it
+  ships a `py.typed` marker.
 - This is a 0.x release. Names and behaviour may change before 1.0, and
   CHANGELOG.md will say when they do.
 

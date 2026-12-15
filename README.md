@@ -1,5 +1,6 @@
 # cogbus
 
+[![CI](https://github.com/Angiebio/cogbus/actions/workflows/ci.yml/badge.svg)](https://github.com/Angiebio/cogbus/actions/workflows/ci.yml)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](#status)
@@ -216,8 +217,8 @@ Before release, the code went through seven rounds of independent review
 focused on concurrency and lifecycle defects. The reviewers were AI models
 working from the code and the tests. Each defect fixed in response is pinned by
 a regression test, and what is still open is in the design notes linked
-above. The suite has been run on Python 3.11, 3.12 and 3.13; CI covers 3.11
-to 3.14 on Linux, macOS and Windows.
+above. CI runs the suite on Python 3.11 to 3.14 on Linux, macOS and Windows,
+and smoke-tests the built wheel.
 
 ## Documentation
 
