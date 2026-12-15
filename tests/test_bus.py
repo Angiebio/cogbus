@@ -305,6 +305,37 @@ async def test_stats_include_latency_per_subscriber():
     assert latency["max_ms"] >= 0
 
 
+async def test_every_handler_call_is_counted_under_exactly_one_fate():
+    busy, forever = asyncio.Event(), asyncio.Event()
+
+    async def handler(message):
+        fate = message.payload["fate"]
+        if fate == "raises":
+            raise RuntimeError("bad")
+        if fate == "cancels itself":
+            raise asyncio.CancelledError()
+        if fate != "returns":
+            busy.set()
+            await forever.wait()
+
+    bus = MessageBus(handler_timeout=0.02)
+    bus.subscribe("job/run", handler, name="handler")
+    await bus.start()
+    for fate in ("returns", "raises", "cancels itself", "overruns"):
+        await bus.publish(Message("job/run", {"fate": fate}))
+    await bus.drain()
+    busy.clear()
+    await bus.publish(Message("job/run", {"fate": "is cut off"}))
+    await busy.wait()
+    await bus.stop()                                   # while the last one is running
+
+    stats = bus.stats()
+    fates = ["delivered", "handler_errors", "handler_cancelled", "handler_timeouts",
+             "handler_interrupted"]
+    assert {fate: stats[fate] for fate in fates} == dict.fromkeys(fates, 1)
+    assert stats["handler_latency_ms"]["handler"]["count"] == 5
+
+
 async def test_five_thousand_messages_cross_a_relay_in_order_and_none_go_missing():
     bus = MessageBus(max_queue_size=10_000)
     end = Recorder()

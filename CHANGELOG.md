@@ -10,14 +10,15 @@ topic and bus framework that had lived inside the lab's own application since
 January 2026. It is a port and not a copy. The design has months of use inside
 the lab's own system; none of this standalone code has production use. This
 entry records how it differs from that original, which is not public, and what
-four independent reviews changed before release.
+five independent reviews changed before release.
 
 ### Added
 
 - `TopicRegistry` and `TopicSpec`: declare topics, mark them retained, and give
   them a payload schema or validator that the bus checks on publish.
 - `strict_topics=True`: a bus that refuses undeclared topics.
-- `MessageBus.drain()`, `publish_nowait()`, `replay_retained()`, `pending()`.
+- `MessageBus.drain()`, `publish_nowait()`, `replay_retained()`,
+  `replay_retained_nowait()`, `pending()`.
 - `handler_timeout` for every bus (the original had it only in one mode).
 - `BaseNode.fail()`, `on_start()`, `on_stop()`, and the `NodeState` enum with
   separate STOPPED and FAILED states.
@@ -28,7 +29,9 @@ four independent reviews changed before release.
   `/restart`, `/circuit_open`, `/circuit_reset`, `/alert`, `/budget`).
 - `NodeHealth.STOPPED`, `expect_output_every`, `error_window`,
   `max_failed_restarts`, `backoff_reset_after`.
-- Its own test suite (252 tests) and documentation.
+- Its own test suite and documentation, and `tests/interleavings.py`, which
+  plays thousands of random interleavings of lifecycle calls and checks the
+  lifecycle promises after every step.
 
 ### Changed
 
@@ -40,7 +43,9 @@ four independent reviews changed before release.
 - **Explicit objects** replace the global `get_bus()`, `get_registry()` and
   `get_supervisor()` singletons. Nodes take the bus as a constructor argument.
 - **Idle dispatch** waits on an event; the original polled every 10 ms.
-- **Publishing on an undeclared topic raises**; the original logged a warning.
+- **A node publishing on a topic missing from its `PUBLISHES_TO` raises**
+  `UndeclaredPublishError`; the original logged a warning. The bus itself
+  carries any well-formed topic unless it is built with `strict_topics=True`.
 - **`StoreNode` routes by declared topic lists**; the original looked for
   substrings such as "get" and "store" in the topic name.
 - **`LoopNode.process` is abstract**; the original default warned per message.
@@ -189,6 +194,70 @@ that teardown's error; `supervisor.stop()` reports a lifecycle call that failed
 since the last pass; replay floors are reclaimed under continuous traffic, not
 only when the bus falls idle; DESIGN-NOTES states that `lifecycle_timeout`
 covers only the supervisor's own operations.
+
+### Changed after the fifth independent review (before release)
+
+The fifth review found two more races in the same place, and they were one
+mistake: a decision was made, the code awaited, and the old decision was used
+in a world that had moved on. The rule written after the fourth review
+governed who may cancel a task; nothing governed which life of a node a call
+was about. docs/DESIGN-NOTES.md, section 5b, now has four rules, and the
+lifecycle code is written so that the mistake is hard to make again: a
+lifetime is an object every call holds; a call that must wait does so in one
+place, which asks its question again after every change; and state changes
+only in plain functions, which cannot wait half way. Pinned in
+`tests/test_lifetimes.py`:
+
+- A supervisor restart that had gone out of date could cancel the owner's own
+  later stop: the owner's `stop()` raised `CancelledError` and its `on_stop`
+  never finished. A restart, take-down or retry now carries the lives it is
+  about, ends at once if the owner has moved the node on, and its deadline
+  reaches only the cleanup of those lives, and never one a `stop()` is relying
+  on.
+- A task from a life that was ending could start the node again after waiting
+  through the stop's grace. A start now asks again after every wait.
+- Found next to them by the new hunter: a stop whose caller gave up was
+  forgotten (a FAILED node was then restarted, a starting one came up
+  running); the caller of `fail()` received a `CancelledError` meant for the
+  cleanup; `on_start` calling `stop()` or `start()` on its own node waited for
+  itself for ever; a handler's own `asyncio.timeout` could make the node's
+  cancellation be skipped, so `on_stop` ran under a live handler; an `on_stop`
+  that awaited a task it had cancelled looked like a cancellation of its
+  caller; a task started through another node's hook escaped the publication
+  fence; two health passes at once could crash; a stopping bus could stop a
+  dispatcher started after it; `bus.stop()` swallowed its caller's own
+  cancellation, and a second `stop()` returned before the first one's handlers
+  had finished; after an owner restart, a second crash was restarted on the
+  first one's schedule.
+- A restart's deadline was charged with the time it spent waiting for the
+  failed life's cleanup, so the undo of a start that failed after `on_start`
+  could be cut short before its `on_stop` had begun. Each hook an errand waits
+  on now gets its own `lifecycle_timeout`.
+- `supervisor.stop()` returned while a cleanup its take-down had begun, or its
+  deadline had cancelled, was still running. It now waits up to a second for
+  those too, and never cancels a cleanup itself.
+- A schema of `object`, or of any type that is not a number, refused `True`
+  and `False`. A flag is still refused where a number is asked for.
+- A retry after a circuit's cooldown is now counted like any restart
+  (`restart_count`, `total_restarts`, `total_failed_restarts`) and announced on
+  `supervisor/restart`.
+- A handler call cut off by `bus.stop()` is now counted, in the new
+  `handler_interrupted`: every handler call is counted under exactly one fate.
+  The README no longer claims node-level counters for every fate.
+
+Also: the test runner used `asyncio.wait_for`, which on Python 3.11 runs the
+test in a task of its own, so the check for leftover tasks failed eight tests
+on 3.11 alone; it uses `asyncio.timeout` now. The framework acts on its tasks
+in the order they began (it used to be the order of their memory addresses),
+so a run on a deterministic event loop can be replayed exactly.
+
+Behaviour that changed on purpose: `stop()` is settled when it is called, and
+a `start()` still waiting for its turn at that moment returns without running
+`on_start`; a `stop()` that takes over a failed node's cleanup raises what
+`on_stop` raised; `stop()` called from `on_start`, or from a handler of a node
+that is already stopping, returns at once instead of waiting for itself;
+`start()` called from `on_start` raises `NodeStateError`; an `on_stop` that
+ends in a `CancelledError` nobody sent raises `NodeStateError` instead.
 
 ### Known limitations
 

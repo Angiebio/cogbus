@@ -26,9 +26,12 @@ subscription never receives a message accepted before it was made, even one
 still waiting in a queue; for state, that is what a retained replay is for
 (section 5). A message is lost if the process exits first, if its TTL passes
 while it waits, or if a handler raises. There is no retry and no dead-letter
-queue. `bus.stats()` counts each of these fates separately (`expired`,
-`undelivered`, `handler_errors`, `handler_timeouts`, `handler_cancelled`,
-`rejected`). The counts are aggregates, not a per-message trace.
+queue. `bus.stats()` counts each of these fates separately (`rejected`,
+`expired`, `undelivered`, and for each handler call exactly one of
+`delivered`, `handler_errors`, `handler_timeouts`, `handler_cancelled` and
+`handler_interrupted`, the last for calls cut off by `bus.stop()`). The counts
+are aggregates, not a per-message trace. A retained replay dropped because its
+subscription was removed first is not counted.
 
 **Contained failures.** Each handler call runs as its own task. One that
 raises, overruns `handler_timeout`, or ends cancelled (it cancelled itself,
@@ -137,23 +140,25 @@ practice. (Section 12 says what has been used, and what has not.)
 Each `start()` begins a lifetime of a node, and each `stop()` or `fail()` ends
 one. These are the rules the framework enforces:
 
-- **Lifecycle calls are serialised** by a lock per node. Two simultaneous
-  starts open resources once. A stop that arrives while a start is in progress
-  waits for the start to finish (so a hanging `on_start` also holds up the stop).
+- **Lifecycle calls take turns.** Two simultaneous starts open resources once.
+  A start never runs on top of a cleanup that is still under way; it waits for
+  it. A stop that arrives while `on_start` is running is recorded at once, and
+  carried out the moment `on_start` finishes (so a hanging `on_start` also
+  holds up the stop's return, though not the decision).
 - **`stop()` drains before it closes.** It unsubscribes, gives work in hand up
   to `STOP_GRACE` seconds (default 5) to finish, then ends the lifetime,
   cancels what is left, waits up to `CANCEL_GRACE` seconds (default 1) for
   that, and only then runs `on_stop`. Work that finishes inside `STOP_GRACE`
   may still publish its result; work that answers later, even after ignoring
   the cancellation, may not.
-- **A teardown is never abandoned by accident.** The work of `stop()` and
-  `fail()` runs as a task of its own. If their caller is cancelled, the
-  teardown carries on, and the next `start()` or `stop()` waits for it to
-  finish first; a `stop()` that waited for another stop's teardown raises
-  that teardown's error, if it had one. The one deliberate cancel is the
-  supervisor's: when a restart or take-down outlives `lifecycle_timeout`, the
-  supervisor cancels the node's teardown as well as its own call, so a hanging
-  `on_stop` is told, and the node records that its teardown did not finish.
+- **A stop is settled when it is called.** Only the waiting can be given up.
+  If the caller of `stop()` is cancelled, or times out with `wait_for`, the
+  cleanup carries on and the node still ends STOPPED, including a node that was
+  FAILED and still cleaning up, or one still in `on_start`. Every `stop()` that
+  waited for a cleanup raises what `on_stop` raised.
+- **The owner's last word wins.** A `start()` that is still waiting for its
+  turn when `stop()` is called has been overtaken: it returns without running
+  `on_start`. (A start that has begun finishes, and is then stopped.)
 - **`on_stop` runs as the lifetime it closes.** Neither it nor a task it
   creates can publish once that lifetime has ended (announce a departure
   before calling `stop()`). The same holds for the `on_stop` that undoes a
@@ -162,12 +167,9 @@ one. These are the rules the framework enforces:
   without grace and nothing more from that lifetime is published. Called from
   inside `process` or `sample`, it never waits for its own task, and `on_stop`
   has already run when it returns: return straight away.
-- **An explicit stop wins.** `stop()` on a FAILED or never-started node records
-  STOPPED, so a supervisor leaves it alone. A `fail()` during a stop records
-  the error and the node still ends STOPPED. A supervisor's restart is
-  conditional: inside the node's lifecycle lock it starts the node only if it
-  is still FAILED in the lifetime the supervisor saw fail, so a restart that
-  was queued behind the owner's `stop()` does nothing.
+- **An explicit stop wins over a supervisor.** `stop()` on a FAILED or
+  never-started node records STOPPED, so a supervisor leaves it alone. A
+  `fail()` during a stop records the error and the node still ends STOPPED.
 - **An ended lifetime cannot publish.** `publish()` raises `NodeStateError`
   for code belonging to a lifetime that has ended: work in `process` and
   `sample`, tasks they created, and tasks created by `on_start` (a start that
@@ -177,8 +179,8 @@ one. These are the rules the framework enforces:
 - **A sensor whose sampler dies has failed.** A sampler cancelled by anything
   other than the node's own shutdown, inside `sample()` or between samples
   (including `sample()` raising `CancelledError`), records the error and
-  fails the node, so a supervisor
-  restarts it instead of seeing an idle, healthy sensor that samples nothing.
+  fails the node, so a supervisor restarts it instead of seeing an idle,
+  healthy sensor that samples nothing.
 - **Work in hand is counted explicitly.** `stats.in_flight` counts `process`
   and `sample` calls under way, `stats.completed` the ones that have ended.
   Neither is derived from the error count, which also includes `fail()` calls.
@@ -190,26 +192,47 @@ resource that `on_stop` has closed. A start cancelled in the middle of
 `on_start` does not run `on_stop` (on_start never finished); undoing a
 half-finished `on_start` is `on_start`'s own job.
 
-## 5b. Who owns cancellation and cleanup
+## 5b. Who may act, and when
 
-Four parts of the framework can cancel a task: a handler deadline, the bus
-stopping, a node stopping, and the supervisor (its deadline, or its own stop).
-One rule decides between them, and the code holds to it at every site through
-one helper:
+Several parties can cancel a task or change a node's life: its owner, its own
+work, the bus (a deadline, or stopping), the supervisor (an errand, its
+deadline, or stopping) and the event loop shutting down. Four rules decide
+between them. The first two say who; the last two say when.
 
-1. **A task is cancelled at most once.** Whoever cancels it first owns that
-   cancellation. Anyone who would cancel it later waits for it instead, with
-   their own grace, and never cancels it again. So cleanup a task runs after
-   its cancellation (a `finally`, an undo in `on_start`) is never interrupted
-   by another part of the framework.
-2. **Code acts only within the lifetime it was started in.** Every handler,
-   sampler, `on_start` and `on_stop` call, and every task they create, carries
-   the node lifetime it belongs to. Once that lifetime has ended, such code can
-   neither publish nor `start`, `stop` or `fail` the node: each raises
-   `NodeStateError`. The node's owner, or a supervisor, acts from outside any
-   lifetime and is not limited by this.
+1. **The framework cancels a task at most once.** Whoever in the framework
+   cancels it first owns that cancellation; anyone who would cancel it later
+   waits for it instead, with their own grace. So cleanup that a task runs
+   after the framework cancelled it (a `finally`, an undo in `on_start`) is
+   never interrupted by another part of the framework. The record is the
+   framework's own, not `Task.cancelling()`: that count also rises, and falls
+   again, inside every `asyncio.timeout` a handler uses, and read at that
+   moment it would make a cancellation be skipped and lost.
+2. **Work acts only within the life it belongs to.** Every handler, sampler,
+   `on_start` and `on_stop` call, and every task they create, carries the
+   lifetimes it belongs to (more than one when a node's hook starts another
+   node). Once a life has ended, its work can neither publish nor `start`,
+   `stop` or `fail` the node; each raises `NodeStateError`. The owner and the
+   supervisor act from outside any life of the node. A stop or fail called by
+   the node's own work speaks for its own life and no later one.
+3. **Decide after waiting, never before.** A lifecycle call that has to wait
+   waits in one place, which asks its question again every time the node
+   changes and returns in the same step as the answer, so nothing can change
+   between the answer and what the call does with it. Anything that changes a
+   node's state is a plain function, which cannot wait half way. And every
+   call is about one life, which it holds as an object: a supervisor's restart
+   is about the life it saw fail (and the one it begins); if the owner has
+   stopped or restarted the node in the meantime, the restart ends at once
+   without touching anything, and its deadline can only ever cut short the
+   hooks of those same lives.
+4. **A stop, once called, is the owner's.** No supervisor deadline cuts short a
+   cleanup a `stop()` is waiting on, or an `on_start` a `stop()` is waiting to
+   follow, and no supervisor restarts the node afterwards. That includes a
+   cleanup the supervisor began (a take-down, or a crash) that an owner's
+   `stop()` has since taken over. One case is a tie, decided in the deadline's
+   favour: a `stop()` that arrives in the step just after the deadline cut a
+   cleanup short cannot save it, and raises `NodeStateError` to say so.
 
-What the rule costs, written down rather than worked around:
+What the rules cost, written down rather than worked around:
 
 - A task that swallows its one cancellation is never cancelled again by the
   framework. It is waited for (each owner's grace), counted where it is
@@ -219,7 +242,24 @@ What the rule costs, written down rather than worked around:
   `start()` from a handler raises at the `start()`, because the handler belongs
   to the lifetime that ended. Call `fail()` and let a supervisor restart it, or
   have the owner do it.
+- Work cannot wait for a stop that is waiting for that work. `stop()` or
+  `fail()` called by the node's own work (in `on_start`, in a handler of a node
+  that is already stopping, or in any task such code is waiting for, such as a
+  `TaskGroup` child) records its decision and returns at once. Only a handler
+  or sampler that calls them itself waits, because it alone is left out of the
+  cleanup's wait. `start()` called by the node's own work is a no-op while the
+  node runs and raises `NodeStateError` otherwise.
 - `on_stop` cannot `fail()` or `stop()` the node it is closing.
+- A task inherits the lifetimes of the code that created it, and code with no
+  lifetime in its context counts as the owner. Start the bus and the
+  supervisor from outside any node's hooks, or their tasks will count as part
+  of that node's life; and a coroutine sent in from another thread, or a task
+  the owner created and lends to node code, acts as the owner.
+- `bus.stop()` called from a handler cancels that handler with the rest. To
+  shut down on a message, hand the stop to a task of your own and return.
+
+`tests/interleavings.py` checks these rules, and the promises of section 5a,
+after every step of thousands of random interleavings; see CONTRIBUTING.md.
 
 ## 6. Supervision
 
@@ -246,12 +286,21 @@ supervisor code. The decisions behind its behaviour:
   nodes are reported and never restarted automatically, because cancelling
   work in the middle is a decision for whoever wrote the node.
 - **A health pass never sleeps and never waits on a node.** Restart delays are
-  due times on a schedule. A restart, a take-down or the retry after a
-  cooldown runs as its own task, one at a time per node; a hook that finishes
-  at once is settled in the same pass, and one that waits is looked at again
-  on later passes. One that outlives `lifecycle_timeout` (default 30 seconds,
-  on the supervisor's clock) is cancelled and counted as a failed restart.
-  While a node has such a call in progress, its health is held where it was.
+  due times on a schedule, each for the crash it was set for: a node that is
+  restarted by its owner and fails again gets its own full delay. A restart, a
+  take-down or the retry after a cooldown is an errand: a task of its own, one
+  at a time per node, about the life the supervisor judged (section 5b, rule
+  3). Every node is judged and its errand sent off in one step; then the pass
+  gives the errands a few turns of the event loop, so one that finishes at
+  once is settled in the same pass, and one that waits is looked at again on
+  later passes. Each hook an errand waits on (the failed life's cleanup, its
+  own `on_start`, the undo of a start that failed after `on_start`) gets
+  `lifecycle_timeout` (default 30 seconds, on the supervisor's clock), timed
+  from the pass that first saw it; past that, the errand is cancelled, the
+  cleanup of its own lives is cut short, and it is counted as failed. While a node has
+  an errand in progress, its health is held where it was. A retry after a
+  cooldown is counted like any restart, in `restart_count`, `total_restarts`
+  and `total_failed_restarts`, and announced on `supervisor/restart`.
 - **An open circuit takes the node off the bus with `fail()`**, not `stop()`,
   so that an owner who stops the node during the cooldown is obeyed: at the
   half-open retry the supervisor restarts the node only if it is still FAILED.
@@ -340,7 +389,7 @@ the new one.
 | Message | Two types (a TypedDict on the bus, a dataclass in nodes), bridged by duck typing; source, timestamp and trace id were tucked into the payload under `_`-prefixed keys | One frozen `Message`; envelope fields stay on the envelope |
 | TTL | Carried, documented, never enforced | Enforced at dispatch |
 | Idle bus | Polled every 10 ms | Sleeps on an event |
-| Undeclared publish | Logged a warning | Raises `UndeclaredPublishError` |
+| A node publishing outside its `PUBLISHES_TO` | Logged a warning | Raises `UndeclaredPublishError` (the bus itself refuses an undeclared topic only when `strict_topics=True`) |
 | `StoreNode` routing | By substring of the topic ("get" in the name meant read) | By declared `WRITE_TOPICS`, `READ_TOPICS`, `DELETE_TOPICS` |
 | `LoopNode.process` | Default logged a warning per message | Abstract: forgetting it fails at construction |
 | Node start | Plain subscribe; no retained replay | Retained values are replayed |
@@ -397,13 +446,14 @@ Not promises. Roughly in the order we think they matter:
 
 ## 14. Known limitations
 
-Three independent reviews of this package looked for concurrency,
-lifecycle and cleanup defects before release; a fourth found that the last
-of them shared one cause, and section 5b is the rule that replaced the
-patches. Every reported reproduction is a regression test
-(`tests/test_interactions.py`, `tests/test_validation.py` and
-`tests/test_review_pass2.py` to `tests/test_review_pass4.py`), and
-CHANGELOG.md lists them. The findings that were not fixed, and the limits
+Five independent reviews of this package looked for concurrency, lifecycle
+and cleanup defects before release. The fourth found that the latest of them
+shared one cause, and the fifth that the rule written then covered tasks but
+not lifetimes; section 5b now covers both, and `tests/interleavings.py` looks
+for what no reviewer thought of. Every reported reproduction is a regression
+test (`tests/test_interactions.py`, `tests/test_validation.py`,
+`tests/test_review_pass2.py` to `tests/test_review_pass4.py` and
+`tests/test_lifetimes.py`), and CHANGELOG.md lists them. The findings that were not fixed, and the limits
 the fixes leave, are these:
 
 - **Late handlers are not capped.** A handler that outlives `handler_timeout`
@@ -420,21 +470,30 @@ the fixes leave, are these:
   in a clean environment and imported from outside the source tree by hand, on
   Python 3.13 on Windows. The CI step that does the same on every platform has
   not run yet.
-- **A teardown is bounded only by `on_stop`, except one the supervisor
-  started.** A node whose `on_stop` never returns keeps every later `start()`
-  and `stop()` of that node waiting; cancelling the caller does not end the
-  teardown (on purpose: incidental cancellation must not abandon cleanup).
-  Bound slow closes inside `on_stop`. `lifecycle_timeout` applies only to the
-  supervisor's own operations (its restarts, take-downs and retries): a
-  `stop()` the owner called directly has no deadline, even on a supervised
-  node. `supervisor.stop()` cancels only its own waiting, and waits up to a
-  second for cleanup its own deadline started (rule 1, section 5b).
-- **A teardown cut off at the supervisor's deadline is not finished.** The
+- **A cleanup is bounded only by `on_stop`, unless it is the supervisor's.** A
+  node whose `on_stop` never returns keeps every later `start()` and `stop()`
+  of that node waiting; cancelling the caller does not end the cleanup (on
+  purpose: incidental cancellation must not abandon cleanup). Bound slow closes
+  inside `on_stop`. `lifecycle_timeout` applies only to the supervisor's own
+  errands (its restarts, take-downs and retries) and to the cleanup of the
+  life an errand is about, and only until a `stop()` takes that cleanup over:
+  a `stop()` has no deadline, even on a supervised node (section 5b, rule 4).
+  `supervisor.stop()` cancels its restarts and never a cleanup; it waits up to
+  a second, all told, for its errands and for the cleanups they began or their
+  deadlines cancelled, then logs what is still running and returns. The
+  node's own `stop()` waits for the rest.
+- **A cleanup cut off at the supervisor's deadline is not finished.** The
   node records it (`stats.last_error`), and a later restart runs `on_start`
   over whatever `on_stop` did not close. Make `on_start` tolerate that.
 - **Swapping a node under a lifecycle call is refused.** `register()` raises
   while a restart or take-down of the old node object is in progress; wait,
-  or unregister first.
+  or unregister first. After `unregister()` and `register()` of the same node,
+  the old errand may still be out while a new one is sent; both are about one
+  life, so only one can act, and the other ends doing nothing.
+- **`check_once()` called by hand keeps working after `stop()`.** The
+  supervisor has no stopped state of its own: `stop()` ends the background
+  loop and the errands under way, and a pass you run yourself afterwards can
+  send new ones.
 - **Budget recovery is announced late.** A loop whose budget window rolls over
   hears `window_rolled` on its next `record_usage`, not at the moment of the
   roll. Reads in between no longer lose the event.

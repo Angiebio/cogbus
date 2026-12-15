@@ -387,7 +387,8 @@ async def test_a_sensor_can_declare_itself_broken_from_inside_sample():
 
     sensor = Dying(MessageBus())
     await sensor.start()
-    await eventually(lambda: sensor.state is NodeState.FAILED)
+    # ...and the sampler has finished too (its fail() waits for on_stop).
+    await eventually(lambda: sensor.state is NodeState.FAILED and sensor.stats.in_flight == 0)
     assert "unplugged" in sensor.stats.last_error
 
 

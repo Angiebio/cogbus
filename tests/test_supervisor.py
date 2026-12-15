@@ -233,6 +233,36 @@ async def test_an_open_circuit_is_tried_again_after_the_cooldown(clock):
     assert supervisor.get_node_health("worker").failed_restarts == 0
 
 
+async def test_a_retry_after_the_cooldown_is_counted_like_any_restart(clock):
+    bus = MessageBus()
+    events = Recorder()
+    bus.subscribe("supervisor/restart", events)
+    node = Worker(bus)
+    supervisor = LoopSupervisor(bus=bus, clock=clock)
+    supervisor.register(node, circuit_threshold=1, circuit_reset_seconds=1)
+
+    async with running(bus):
+        await node.start()
+        supervisor.record_error("worker", "bad")
+        await supervisor.check_once()                  # opens the circuit
+        node.refuse_starts = 1
+        clock.advance(2)
+        await supervisor.check_once()                  # the first retry is refused
+        totals = supervisor.get_system_health()["stats"]
+        assert totals["total_failed_restarts"] == 1 and totals["total_restarts"] == 0
+        assert supervisor.is_circuit_open("worker")
+
+        clock.advance(2)
+        await supervisor.check_once()                  # the second one works
+        assert node.running
+        totals = supervisor.get_system_health()["stats"]
+        assert totals["total_failed_restarts"] == 1 and totals["total_restarts"] == 1
+        assert supervisor.get_node_health("worker").restart_count == 1
+        await bus.drain()
+
+    assert [p["node"] for p in events.payloads] == ["worker"]
+
+
 # --- errors and the circuit breaker ---------------------------------------
 
 

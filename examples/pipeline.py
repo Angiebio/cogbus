@@ -157,7 +157,7 @@ async def main():
     health = supervisor.get_system_health()
     print(f"system healthy: {health['healthy']}, restarts: {health['stats']['total_restarts']}")
 
-    await supervisor.stop()             # first, or it would resurrect what we stop next
+    await supervisor.stop()             # first: no restart of its own under way as we stop
     await registry.stop_all()
     await bus.stop()
 

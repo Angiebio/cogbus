@@ -34,7 +34,11 @@ async def _run_and_check(function, arguments):
     asyncio.get_running_loop().set_exception_handler(
         lambda loop, context: reports.append(context)
     )
-    await asyncio.wait_for(function(**arguments), TEST_TIMEOUT_SECONDS)
+    # asyncio.timeout, not wait_for: on Python 3.11 wait_for runs the test in a
+    # task of its own, and the check for leftover tasks below would then find
+    # this one still waiting for it.
+    async with asyncio.timeout(TEST_TIMEOUT_SECONDS):
+        await function(**arguments)
     # Give callbacks that are already scheduled one turn to finish, and let
     # finished tasks nobody looked at be collected, which is when the loop
     # reports an exception that was never retrieved.

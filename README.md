@@ -12,7 +12,7 @@ plain publish/subscribe it adds what long-running loops turn out to need:
 retained state for parts that start late, typed topics, a registry that checks
 the wiring before anything runs, and a supervisor that restarts what crashes.
 
-It is about 3,400 lines of Python including comments, has no dependencies, and
+It is about 3,600 lines of Python including comments, has no dependencies, and
 is meant to be read in an afternoon.
 
 ## Quickstart
@@ -103,8 +103,9 @@ Nodes come in three kinds, because that is how the work divides:
   a soft limit a loop is told to slow down, at the quota to stop. Nothing is
   enforced; a loop that asks `supervisor.should_run(name)` before each round
   is governed by it.
-- **Aggregate counters** for every fate a message can meet (delivered,
-  rejected, expired, failed, timed out, cancelled), per bus and per node. They
+- **Aggregate counters** on the bus for every fate a message and a handler
+  call can meet (delivered, rejected, expired, failed, timed out, cancelled,
+  cut off at shutdown); each node keeps a smaller set of its own. They
   are counts, not a per-message trace.
 
 A larger example, [examples/pipeline.py](examples/pipeline.py), wires a sensor,
@@ -224,5 +225,6 @@ Copyright 2026 Angela N Johnson.
 
 We chose a permissive licence with an explicit patent grant so that anyone can
 build on this, including other open-source projects under permissive licences,
-and so that it sits easily beside the systems it borrows from: ROS 2, Ray and
-NATS are Apache-2.0 too.
+and so that it sits easily beside the systems it borrows from: Ray, NATS and
+most of ROS 2 are Apache-2.0 too (ROS 2 also carries code from ROS 1 under
+BSD-3-Clause).

@@ -24,11 +24,16 @@ It reads each node's own counters (``node.stats``), so nodes need no
 supervisor-specific code and never learn that they are being watched.
 
 The supervisor never awaits a node's lifecycle hooks inside a health pass.
-A restart, a take-down or a retry after cooldown runs as its own task, one at
-a time per node; the pass looks at it, and moves on to the next node. One
-that outlives ``lifecycle_timeout`` is cancelled and counted as a failed
-restart. While a node has such a call in progress its health is held where
-it was.
+A restart, a take-down or a retry after cooldown is an errand: a task of its
+own, one at a time per node. The pass sends it off and looks in on it later.
+Each hook it waits on (the failed life's cleanup, its own on_start, the undo of
+that start) gets ``lifecycle_timeout``; past that, the errand is cancelled and
+counted as failed.
+While a node has an errand in progress its health is held where it was.
+
+An errand is about one life of the node, the one the supervisor saw go wrong,
+and carries that life with it. If the owner stops or restarts the node first,
+the errand has nothing left to do and ends without touching anything.
 
 Limits worth knowing: it lives in the same process as the nodes, so it cannot
 save you from a dead process, and it cannot interrupt a handler that blocks
@@ -43,21 +48,21 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Coroutine, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Coroutine, Deque, Dict, List, Optional, Set, Tuple
 
 from ._ownership import cancel_once
 from .budget import BudgetState, ResourceBudget
 from .bus import MessageBus
 from .message import Message, Priority
-from .node import BaseNode, NodeState
+from .node import BaseNode, NodeState, _Lifetime
 
 logger = logging.getLogger(__name__)
 
-# Event-loop turns a freshly launched lifecycle call gets to finish in the
-# same health pass before the pass moves on and looks again next time.
+# Event-loop turns the errands of one health pass get to finish in the same
+# pass, before it moves on and looks again next time.
 _SETTLE_TURNS = 20
 
-# How long supervisor.stop() waits for lifecycle calls it has cancelled.
+# How long supervisor.stop() waits for its errands and the cleanup they began.
 _STOP_WAIT_SECONDS = 1.0
 
 
@@ -97,7 +102,7 @@ class NodeStatus:
     name: str
     health: NodeHealth = NodeHealth.UNKNOWN
     error_count: int = 0            # errors inside the current error window
-    restart_count: int = 0          # successful restarts
+    restart_count: int = 0          # successful restarts, retries after a cooldown included
     failed_restarts: int = 0        # consecutive restart attempts that raised or timed out
     last_heartbeat: Optional[float] = None
     last_output: Optional[float] = None
@@ -127,11 +132,56 @@ class NodeStatus:
 
 @dataclass
 class SupervisorStats:
+    """Totals since the supervisor was made. Every restart is counted, whether
+    it followed a crash or a circuit's cooldown."""
+
     started_at: Optional[float] = None
     health_checks: int = 0
     total_restarts: int = 0
     total_failed_restarts: int = 0
     total_circuit_opens: int = 0
+
+
+@dataclass(eq=False)
+class _Errand:
+    """One lifecycle call made by the supervisor, and the lives it may touch.
+
+    ``kind`` is "restart", "half_open" (the retry after a cooldown) or
+    "take_down" (the circuit opened). ``lives`` holds the life it was sent to
+    end or replace and, for a restart, the one it begins.
+    """
+
+    kind: str
+    name: str
+    node: BaseNode
+    lives: Tuple[_Lifetime, ...]
+    task: "asyncio.Task[bool]"
+    started: float
+    timed_out: bool = False
+    counted: bool = False           # its failure has been recorded
+    # What the errand is waiting on now: the failed life's cleanup, its own
+    # on_start, or the undo of that start. Each gets its own deadline, timed
+    # from the health pass that first saw it, so time spent waiting for one is
+    # never charged to the next.
+    phase: Tuple[Any, ...] = ()
+    phase_since: float = 0.0
+
+    def unfinished(self) -> "Set[asyncio.Task[Any]]":
+        """What is still running on its account: itself, and the node's cleanup
+        of one of its lives (unless the owner's stop() has taken that over)."""
+        cleanup = self.node._supervised_cleanup(*self.lives)
+        tasks = {self.task} if cleanup is None else {self.task, cleanup}
+        return {task for task in tasks if not task.done()}
+
+    def report_failure(self, _task: Any = None) -> None:
+        """Log an error that no health pass is going to look at."""
+        error = None if self.task.cancelled() else self.task.exception()
+        if error is not None:
+            logger.error(
+                "supervisor: %s of %r failed after its last health pass: %s: %s",
+                self.kind, self.name, type(error).__name__, error,
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
 
 @dataclass
@@ -142,6 +192,7 @@ class _Watch:
     status: NodeStatus
     backoff: float
     errors: Deque[float] = field(default_factory=deque)
+    crashed: Optional[_Lifetime] = None     # the failed life next_restart_at is about
     next_restart_at: Optional[float] = None
     last_restart_at: Optional[float] = None
     restart_delay: float = 0.0
@@ -150,12 +201,7 @@ class _Watch:
     seen_errors: int = 0
     seen_finished: int = 0
     seen_published: int = 0
-    # The lifecycle call in progress for this node, if any: "restart",
-    # "half_open" (the retry after a cooldown) or "take_down" (circuit opened).
-    op: Optional[asyncio.Task] = None
-    op_kind: str = ""
-    op_started: float = 0.0
-    op_timed_out: bool = False
+    errand: Optional[_Errand] = None        # the lifecycle call in progress, if any
     # The health we last told the world about. Comparing against this, and
     # not against the previous pass, means a change made between passes (a
     # circuit opened by record_error, say) is still announced.
@@ -175,8 +221,9 @@ class LoopSupervisor:
     backoff_reset_after  seconds of continuous health after which the delay
                          starts over
     error_window         seconds an error counts towards DEGRADED and the circuit
-    lifecycle_timeout    seconds (on ``clock``) a restart or take-down may take
-                         before it is cancelled and counted as failed
+    lifecycle_timeout    seconds (on ``clock``) each hook a restart or take-down
+                         waits on may take before the errand is cancelled and
+                         counted as failed
     clock                monotonic clock, injectable for tests
 
     Drive it with ``start()`` for a background loop, or call ``check_once()``
@@ -222,7 +269,10 @@ class LoopSupervisor:
         # actually accepted one that reflects the latest change.
         self._health_dirty = True
         self._published_health: Optional[str] = None
-        self._detached: set = set()
+        # Every errand with something still running, whether or not its node is
+        # still registered; and monitors told to stop that have not ended yet.
+        self._errands: List[_Errand] = []
+        self._stopping: "Set[asyncio.Task[None]]" = set()
 
         self.TOPIC_HEALTH = f"{topic_prefix}/health"                # retained snapshot
         self.TOPIC_NODE_HEALTH = f"{topic_prefix}/node_health"      # one node changed
@@ -291,12 +341,14 @@ class LoopSupervisor:
         existing = self._watches.get(name)
         if existing is not None:
             if existing.node is not node:
-                if existing.op is not None and not existing.op.done():
+                errand = existing.errand
+                if errand is not None and not errand.task.done():
                     raise ValueError(
-                        f"cannot swap the node under {name!r}: a {existing.op_kind} "
+                        f"cannot swap the node under {name!r}: a {errand.kind} "
                         "of the old node is in progress; wait for it, or "
                         "unregister first"
                     )
+                self._let_go(existing)
                 existing.node = node
                 self._sync_counters(existing)
             return name
@@ -323,36 +375,28 @@ class LoopSupervisor:
     def unregister(self, name: str) -> bool:
         """Stop supervising a node. Do this before retiring a node for good.
 
-        A lifecycle call already in progress for it stays the supervisor's:
-        it is left to finish, and ``stop()`` cancels and joins it.
+        An errand already under way for it stays the supervisor's: it is left
+        to finish, its deadline still applies, and ``stop()`` cancels and joins
+        it. Its error, if it has one, is logged.
         """
         watch = self._watches.pop(name, None)
         if watch is None:
             return False
         self._health_dirty = True
-        op = watch.op
-        if op is not None and op.done():
-            # Finished since the last pass: its outcome is still reported.
-            self._report_unsettled(watch.op_kind, name, op)
-        elif op is not None:
-            # Still ours to finish: stop() cancels and joins it, and its
-            # result is retrieved when it ends.
-            self._detached.add(op)
-            op.add_done_callback(self._forget_detached)
+        self._let_go(watch)
         return True
 
-    def _report_unsettled(self, kind: str, name: str, op: asyncio.Task) -> None:
-        error = self._retrieve(op)
-        if error is not None:
-            logger.error(
-                "supervisor: %s for %r failed after its last health pass: %s: %s",
-                kind, name, type(error).__name__, error,
-                exc_info=(type(error), error, error.__traceback__),
-            )
-
-    def _forget_detached(self, op: asyncio.Task) -> None:
-        self._detached.discard(op)
-        self._report_unsettled("lifecycle call", op.get_name(), op)
+    @staticmethod
+    def _let_go(watch: _Watch) -> None:
+        """No health pass will look at this errand again: see that its error is
+        logged, now or when it ends. stop() still finds it in ``_errands``."""
+        errand, watch.errand = watch.errand, None
+        if errand is None:
+            return
+        if errand.task.done():
+            errand.report_failure()
+        else:
+            errand.task.add_done_callback(errand.report_failure)
 
     @staticmethod
     def _sync_counters(watch: _Watch) -> None:
@@ -464,36 +508,33 @@ class LoopSupervisor:
     async def stop(self) -> None:
         """Stop watching. Do this before stopping the nodes at shutdown.
 
-        Any restart or take-down still in progress is cancelled (a node whose
-        restart is cancelled is left FAILED) and waited for briefly. This
-        happens whether or not the background loop was ever started.
+        A restart still in progress is cancelled (its node is left FAILED) and
+        waited for. A node's cleanup is never cancelled here: one that an errand
+        started, or that a deadline has already cancelled, is given the same
+        second to finish. What is still running after that is logged and left,
+        and the node's own ``stop()`` will wait for it. This happens whether or
+        not the background loop was ever started.
         """
-        task, self._task = self._task, None
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        ops = [w.op for w in self._watches.values() if w.op is not None and not w.op.done()]
-        ops += [op for op in self._detached if not op.done()]
-        for op in ops:
-            # Section 5b, rule 1: an operation our deadline already cancelled
-            # is cleaning up; wait for it rather than cut that short.
-            cancel_once(op)
-        if ops:
-            _, stubborn = await asyncio.wait(ops, timeout=_STOP_WAIT_SECONDS)
+        monitor, self._task = self._task, None
+        if monitor is not None and cancel_once(monitor):
+            self._stopping.add(monitor)
+            monitor.add_done_callback(self._stopping.discard)
+        for watch in self._watches.values():
+            self._settle(watch, self._clock())      # whatever ended since the last pass
+            self._let_go(watch)
+        waiting: "Set[asyncio.Task[Any]]" = set(self._stopping)
+        for errand in self._errands:
+            waiting |= errand.unfinished()
+            cancel_once(errand.task)        # section 5b, rule 1
+        # All of it was decided above, in one step. From here we only wait, so a
+        # caller who gives up loses nothing but the waiting.
+        if waiting:
+            _, stubborn = await asyncio.wait(waiting, timeout=_STOP_WAIT_SECONDS)
             if stubborn:
                 logger.error(
-                    "supervisor: %d lifecycle call(s) ignored cancellation at stop",
-                    len(stubborn),
+                    "supervisor: still running %.1fs after stop: %s",
+                    _STOP_WAIT_SECONDS, ", ".join(sorted(t.get_name() for t in stubborn)),
                 )
-        for name, watch in self._watches.items():
-            if watch.op is not None and watch.op.done():
-                # Reported, not merely retrieved: an error since the last
-                # pass would otherwise vanish at shutdown.
-                self._report_unsettled(watch.op_kind, name, watch.op)
-                watch.op = None
 
     async def _monitor(self) -> None:
         while True:
@@ -519,27 +560,32 @@ class LoopSupervisor:
         node. A watchman who dozes at one bedside guards nobody else.
         """
         now = self._clock()
-        changed = False
-        for name, watch in list(self._watches.items()):
-            status = watch.status
-            if watch.op is not None:
-                self._settle(watch, now)
-            if watch.op is None:
-                self._observe(watch, now)
-                status.health = self._assess(watch, now)
+        # Everything up to the pause below is one step: each node is judged and
+        # its errand launched with nothing able to change in between.
+        self._errands = [errand for errand in self._errands if errand.unfinished()]
+        for errand in self._errands:
+            self._enforce_deadline(errand, now)
+        for watch in self._watches.values():
+            self._judge(watch, now)
+        launched = [w.errand for w in self._watches.values() if w.errand and w.errand.started == now]
+        # A few turns of the event loop, never real time: enough for a hook that
+        # waits on nothing outside, so the common restart is settled in one pass.
+        for _ in range(_SETTLE_TURNS):
+            if all(errand.task.done() for errand in launched):
+                break
+            await asyncio.sleep(0)
 
-                if status.health is NodeHealth.CRASHED:
-                    await self._handle_crashed(watch, now)
-                else:
-                    # No longer crashed: drop any restart that was scheduled, or
-                    # a stale due time would fire an instant restart next crash.
-                    watch.next_restart_at = None
-                if status.health is NodeHealth.CIRCUIT_OPEN:
-                    await self._handle_open_circuit(watch, now)
-                if watch.op is None:
-                    status.health = self._assess(watch, now)
+        # The world may have changed while we paused: look at what is there now.
+        for errand in launched:
+            self._note_phase(errand, now)       # an on_start that began in this pass
+        changed = False
+        for name, watch in self._watches.items():
+            status = watch.status
+            self._settle(watch, now)
+            if watch.errand is None:
+                status.health = self._assess(watch, now)
                 self._track_backoff_reset(watch, now)
-            # else: a lifecycle call is still running; health is held as it was.
+            # else: the errand is still out; health is held as it was.
 
             before = watch.announced
             if status.health is not before:
@@ -566,7 +612,24 @@ class LoopSupervisor:
             self._health_dirty = True
         if self._health_dirty:
             self._queue(self.TOPIC_HEALTH, health, retain=True)
-        await self._flush()
+        self._flush()
+
+    def _judge(self, watch: _Watch, now: float) -> None:
+        """Observe one node, decide, and launch at most one errand. Never waits."""
+        self._settle(watch, now)
+        if watch.errand is not None:
+            return
+        self._observe(watch, now)
+        status = watch.status
+        status.health = self._assess(watch, now)
+        if status.health is NodeHealth.CRASHED:
+            self._handle_crashed(watch, now)
+        else:
+            # No longer crashed: drop any restart that was scheduled, or
+            # a stale due time would fire an instant restart next crash.
+            watch.crashed = watch.next_restart_at = None
+        if status.health is NodeHealth.CIRCUIT_OPEN:
+            self._handle_open_circuit(watch, now)
 
     def _track_backoff_reset(self, watch: _Watch, now: float) -> None:
         # The delay starts over after a continuous healthy spell, not merely
@@ -661,117 +724,138 @@ class LoopSupervisor:
     # Corrective action
     # ------------------------------------------------------------------
 
-    async def _launch(
-        self, watch: _Watch, kind: str, now: float, operation: Coroutine[Any, Any, None]
+    def _launch(
+        self,
+        watch: _Watch,
+        kind: str,
+        now: float,
+        lives: Tuple[_Lifetime, ...],
+        call: Coroutine[Any, Any, bool],
     ) -> None:
-        """Run a lifecycle call as its own task; settle it now if it is done at once.
-
-        A hook that completes without waiting on anything outside (the common
-        case) is settled in the same pass, within a few event-loop turns. One
-        that waits is looked at again on later passes.
-        """
-        watch.op = asyncio.create_task(operation, name=f"supervisor-{kind}-{watch.status.name}")
-        watch.op_kind = kind
-        watch.op_started = now
-        watch.op_timed_out = False
-        # A few event-loop turns, never real time: enough for a hook that
-        # waits on nothing outside (a teardown task, a lock nobody holds).
-        for _ in range(_SETTLE_TURNS):
-            if watch.op.done():
-                break
-            await asyncio.sleep(0)
-        self._settle(watch, now)
-
-    def _settle(self, watch: _Watch, now: float) -> None:
-        op = watch.op
-        assert op is not None
-        kind = watch.op_kind
-        if not op.done():
-            if not watch.op_timed_out and now - watch.op_started > self._lifecycle_timeout:
-                watch.op_timed_out = True
-                cancel_once(op)
-                # Cancelling our call alone would only stop our waiting: a
-                # node's teardown is shielded from its callers. The deadline
-                # is meant for the operation, so it reaches the teardown too.
-                teardown = getattr(watch.node, "_teardown_task", None)
-                if teardown is not None:
-                    cancel_once(teardown)
-                self._op_failed(
-                    watch, now, f"{kind} timed out after {self._lifecycle_timeout:g}s", None
-                )
-            return
-        watch.op = None
-        error = self._retrieve(op)
-        if watch.op_timed_out:
-            return  # already counted when the deadline passed
-        if op.cancelled():
-            self._op_failed(watch, now, f"{kind} was cancelled", None)
-        elif error is not None:
-            self._op_failed(watch, now, f"{kind} failed: {type(error).__name__}: {error}", error)
-        else:
-            self._op_succeeded(watch, now, op.result())
+        name = watch.status.name
+        task = asyncio.create_task(call, name=f"supervisor-{kind}-{name}")
+        watch.errand = _Errand(kind, name, watch.node, lives, task, started=now)
+        watch.errand.phase_since = now
+        self._errands.append(watch.errand)
 
     @staticmethod
-    def _retrieve(op: asyncio.Task) -> Optional[BaseException]:
-        if op.cancelled():
-            return None
-        return op.exception()
+    def _note_phase(errand: _Errand, now: float) -> bool:
+        """Record what the errand waits on now. True if that has just changed."""
+        phase = (errand.node._life, errand.node.state)
+        if phase == errand.phase:
+            return False
+        errand.phase, errand.phase_since = phase, now
+        return True
 
-    def _op_failed(
-        self, watch: _Watch, now: float, reason: str, error: Optional[BaseException]
+    def _enforce_deadline(self, errand: _Errand, now: float) -> None:
+        if errand.timed_out or errand.task.done():
+            return
+        if self._note_phase(errand, now) or now - errand.phase_since <= self._lifecycle_timeout:
+            return
+        node = errand.node
+        if (
+            node._life not in errand.lives
+            or node.state not in (NodeState.STARTING, NodeState.FAILED)
+            or node._life.stop_asked
+        ):
+            # The owner has moved the node on, or is waiting for this very
+            # on_start to finish so that it can stop the node: either way the
+            # errand is no longer the supervisor's to cut short.
+            return
+        errand.timed_out = True
+        cancel_once(errand.task)
+        # Cancelling the errand alone would only end its waiting: a node's
+        # cleanup is shielded from its callers. The deadline is meant for the
+        # hook that hangs, so it reaches the cleanup too: of the errand's own
+        # lives, and only while no stop() is relying on it.
+        cleanup = node._supervised_cleanup(*errand.lives)
+        if cleanup is not None:
+            cancel_once(cleanup)
+
+    def _settle(self, watch: _Watch, now: float) -> None:
+        """Record how this node's errand ended, if it has."""
+        errand = watch.errand
+        if errand is None:
+            return
+        if errand.timed_out and not errand.counted:
+            errand.counted = True
+            self._errand_failed(
+                watch, errand.kind, now,
+                f"{errand.kind} timed out after {self._lifecycle_timeout:g}s", None,
+            )
+        if not errand.task.done():
+            return
+        watch.errand = None
+        cancelled = errand.task.cancelled()
+        error = None if cancelled else errand.task.exception()
+        if errand.counted:
+            return
+        if cancelled:
+            self._errand_failed(watch, errand.kind, now, f"{errand.kind} was cancelled", None)
+        elif error is not None:
+            self._errand_failed(
+                watch, errand.kind, now,
+                f"{errand.kind} failed: {type(error).__name__}: {error}", error,
+            )
+        elif errand.task.result():
+            self._errand_succeeded(watch, errand.kind)
+        else:
+            # The node was no longer in the life we saw go wrong: its owner
+            # stopped or restarted it first. Neither a success nor a failure.
+            logger.info(
+                "supervisor: no %s of %r; its owner acted first", errand.kind, watch.status.name
+            )
+
+    def _errand_failed(
+        self, watch: _Watch, kind: str, now: float, reason: str, error: Optional[BaseException]
     ) -> None:
-        status, kind = watch.status, watch.op_kind
+        status = watch.status
         exc_info = (type(error), error, error.__traceback__) if error is not None else None
-        if kind == "restart":
-            status.failed_restarts += 1
+        if kind == "take_down":
+            logger.error(
+                "supervisor: taking %r off the bus: %s", status.name, reason, exc_info=exc_info
+            )
+            return
+        status.failed_restarts += 1
+        self._stats.total_failed_restarts += 1
+        logger.error("supervisor: %s for %r", reason, status.name, exc_info=exc_info)
+        if kind == "half_open":
+            status.last_error = f"restart after cooldown failed: {reason}"
+            status.health = NodeHealth.UNKNOWN  # so the circuit can open again
+            self._open_circuit(watch, now, "restart after cooldown failed")
+        else:
             status.last_error = reason
-            self._stats.total_failed_restarts += 1
-            logger.error("supervisor: %s for %r", reason, status.name, exc_info=exc_info)
             if status.failed_restarts >= status.max_failed_restarts:
                 self._open_circuit(
                     watch, now, f"{status.failed_restarts} failed restarts in a row"
                 )
-        elif kind == "half_open":
-            status.last_error = f"restart after cooldown failed: {reason}"
-            logger.error("supervisor: %s for %r", reason, status.name, exc_info=exc_info)
-            status.health = NodeHealth.UNKNOWN  # so the circuit can open again
-            self._open_circuit(watch, now, "restart after cooldown failed")
-        else:  # take_down
-            logger.error(
-                "supervisor: taking %r off the bus: %s", status.name, reason, exc_info=exc_info
-            )
 
-    def _op_succeeded(self, watch: _Watch, now: float, result: Any) -> None:
-        status, kind = watch.status, watch.op_kind
-        self._sync_counters(watch)
-        if kind in ("restart", "half_open") and result is False:
-            # The node was no longer the failure we saw: its owner stopped
-            # or restarted it first. Not a restart, and not a failed one.
-            logger.info(
-                "supervisor: did not restart %r; its owner acted first", status.name
-            )
-            return
-        if kind == "restart":
-            status.restart_count += 1
-            status.failed_restarts = 0
-            watch.errors.clear()
-            status.error_count = 0
-            self._stats.total_restarts += 1
-            logger.warning(
-                "supervisor: restarted %r (restart %d)", status.name, status.restart_count
-            )
-            self._queue(
-                self.TOPIC_RESTART,
-                {
-                    "node": status.name,
-                    "restart_count": status.restart_count,
-                    "after_seconds": watch.restart_delay,
-                },
-            )
-
-    async def _handle_crashed(self, watch: _Watch, now: float) -> None:
+    def _errand_succeeded(self, watch: _Watch, kind: str) -> None:
         status = watch.status
-        if watch.next_restart_at is None:
+        if kind == "take_down":
+            self._sync_counters(watch)      # our own fail() call is not the node's error
+            return
+        status.restart_count += 1
+        status.failed_restarts = 0
+        watch.errors.clear()
+        status.error_count = 0
+        self._stats.total_restarts += 1
+        logger.warning("supervisor: restarted %r (restart %d)", status.name, status.restart_count)
+        self._queue(
+            self.TOPIC_RESTART,
+            {
+                "node": status.name,
+                "restart_count": status.restart_count,
+                "after_seconds": watch.restart_delay,
+            },
+        )
+
+    def _handle_crashed(self, watch: _Watch, now: float) -> None:
+        node, status = watch.node, watch.status
+        if watch.next_restart_at is None or watch.crashed is not node._life:
+            # A crash we had not seen (the owner may have restarted the node
+            # since the last one, and it failed again): its own full delay.
+            watch.crashed = node._life
             watch.next_restart_at = now + watch.backoff
             logger.warning(
                 "supervisor: %r crashed; restart in %.2fs", status.name, watch.backoff
@@ -787,10 +871,12 @@ class LoopSupervisor:
         # loop should slow down too.
         watch.backoff = min(watch.backoff * 2, self._max_backoff)
         watch.last_restart_at = now
-        # Conditional: if the owner stops or restarts the node before this
-        # call gets the node's lifecycle lock, the owner wins.
-        await self._launch(
-            watch, "restart", now, watch.node._supervised_restart(watch.node._generation)
+        self._launch_restart(watch, "restart", now)
+
+    def _launch_restart(self, watch: _Watch, kind: str, now: float) -> None:
+        failed, fresh = watch.node._life, _Lifetime(watch.node)
+        self._launch(
+            watch, kind, now, (failed, fresh), watch.node._supervised_restart(failed, fresh)
         )
 
     def _open_circuit(self, watch: _Watch, now: float, reason: str) -> None:
@@ -809,17 +895,18 @@ class LoopSupervisor:
             },
         )
 
-    async def _handle_open_circuit(self, watch: _Watch, now: float) -> None:
+    def _handle_open_circuit(self, watch: _Watch, now: float) -> None:
         node, status = watch.node, watch.status
         # An open circuit means the node is not called: take it off the bus.
         # fail(), not stop(): FAILED is the supervisor's doing, so an owner who
         # stops the node during the cooldown is obeyed at the half-open retry.
         if node.running:
-            await self._launch(
-                watch, "take_down", now, node.fail("taken off the bus: circuit opened")
+            life = node._life
+            self._launch(
+                watch, "take_down", now, (life,),
+                node._supervised_take_down(life, "taken off the bus: circuit opened"),
             )
-            if watch.op is not None:
-                return
+            return
         opened_at = status.circuit_opened_at
         if opened_at is None or now - opened_at < status.circuit_reset_seconds:
             return
@@ -830,12 +917,11 @@ class LoopSupervisor:
         watch.errors.clear()
         status.error_count = 0
         watch.backoff = self._initial_backoff
+        watch.restart_delay = now - opened_at
         status.health = NodeHealth.UNKNOWN
         self._queue(self.TOPIC_CIRCUIT_RESET, {"node": status.name})
         if node.state is NodeState.FAILED:
-            await self._launch(
-                watch, "half_open", now, node._supervised_restart(node._generation)
-            )
+            self._launch_restart(watch, "half_open", now)
 
     # ------------------------------------------------------------------
     # Reporting
@@ -845,7 +931,7 @@ class LoopSupervisor:
         if self._bus is not None:
             self._outbox.append((topic, payload, retain))
 
-    async def _flush(self) -> None:
+    def _flush(self) -> None:
         outbox, self._outbox = self._outbox, []
         if self._bus is None:
             self._health_dirty = False
@@ -853,7 +939,7 @@ class LoopSupervisor:
         for topic, payload, retain in outbox:
             accepted = False
             try:
-                accepted = await self._bus.publish(
+                accepted = self._bus.publish_nowait(
                     Message(topic, payload, priority=Priority.HIGH, source="supervisor"),
                     retain=retain,
                 )
@@ -872,4 +958,4 @@ class LoopSupervisor:
         # A budget change can change the system's answer to "healthy?", so the
         # retained snapshot follows it at once.
         self._queue(self.TOPIC_HEALTH, self.get_system_health(), retain=True)
-        await self._flush()
+        self._flush()

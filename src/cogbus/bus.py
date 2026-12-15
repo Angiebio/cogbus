@@ -82,19 +82,23 @@ class Subscription:
 
 @dataclass
 class BusStats:
-    """What happened to every message, counted by fate.
+    """What happened to every message, and to every handler call.
 
-    published          accepted onto a queue
-    delivered          handler calls that returned normally
-    rejected           refused at publish because the queue was full
-    expired            dropped at dispatch because the TTL had passed
-    undelivered        dispatched, but no subscription was entitled to it
-    replayed           retained values queued for a new subscription
-    handler_errors     handler calls that raised
-    handler_timeouts   handler calls cancelled for outliving handler_timeout
-    handler_cancelled  handler calls that ended cancelled although the bus did
-                       not cancel them (the handler itself did, or its node
-                       stopping did)
+    Messages
+        published    accepted onto a queue
+        rejected     refused at publish because the queue was full
+        expired      dropped at dispatch because the TTL had passed
+        undelivered  dispatched, but no subscription was entitled to it
+        replayed     retained values queued for a new subscription
+
+    Handler calls. Each one is counted once, under the first of these that
+    becomes true, so the five add up to the calls the bus has finished with:
+        delivered            returned normally
+        handler_errors       raised
+        handler_timeouts     cancelled for outliving handler_timeout
+        handler_cancelled    ended cancelled although the bus did not cancel it
+                             (the handler itself did, or its node stopping did)
+        handler_interrupted  still running when the bus stopped, and cancelled
     """
 
     published: int = 0
@@ -106,6 +110,7 @@ class BusStats:
     handler_errors: int = 0
     handler_timeouts: int = 0
     handler_cancelled: int = 0
+    handler_interrupted: int = 0
     started_at: Optional[float] = None
 
 
@@ -185,6 +190,9 @@ class MessageBus:
         # Handlers cancelled by the bus (deadline or shutdown) are parked here
         # until they actually finish, so none becomes an unobserved task.
         self._late: set = set()
+        # Dispatchers told to stop that have not ended yet (at most a step or
+        # two of the event loop), so that a second stop() can wait for them.
+        self._stopping: set = set()
 
     # ------------------------------------------------------------------
     # Subscribing
@@ -227,7 +235,7 @@ class MessageBus:
         here awaits the handler, so this call cannot be cancelled half way.
         """
         subscription = self.subscribe(pattern, handler, name)
-        self._queue_replays(subscription)
+        self.replay_retained_nowait(subscription)
         return subscription
 
     async def replay_retained(self, subscription: Subscription) -> int:
@@ -240,9 +248,10 @@ class MessageBus:
         it to the newer value), and from then on this subscription does not
         receive any message on that topic older than the value it was shown.
         """
-        return self._queue_replays(subscription)
+        return self.replay_retained_nowait(subscription)
 
-    def _queue_replays(self, subscription: Subscription) -> int:
+    def replay_retained_nowait(self, subscription: Subscription) -> int:
+        """Synchronous twin of ``replay_retained``."""
         queued = 0
         for topic in self._retained:
             if matches(subscription.pattern, topic):
@@ -384,24 +393,31 @@ class MessageBus:
         ``stop`` waits up to ``shutdown_grace`` seconds for them to finish.
         One that ignores cancellation is left running, logged, and counted in
         ``stats()["late_handlers"]``: Python offers no way to force it.
+
+        Called from a handler, it stops the bus and cancels that handler with
+        the rest, so the call raises ``CancelledError`` in it. To shut down on a
+        message, hand the stop to a task of your own and return.
         """
-        if not self.running:
-            return
-        if drain:
+        dispatcher = self._task
+        if drain and self.running:
             try:
                 await self.drain()
             except BusNotRunningError:
-                if self._task is None:
-                    return          # another stop() finished while we drained
-                raise
-        task, self._task = self._task, None
-        if task is None:
-            return                  # another stop() got here first
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+                if self._task is dispatcher:
+                    raise           # it died while we drained; nobody stopped it
+        # Only the dispatcher this call found running. Another stop() may have
+        # finished while we drained, and somebody may have started the bus anew:
+        # that one is not ours to stop.
+        if dispatcher is not None and self._task is dispatcher:
+            self._task = None
+            if cancel_once(dispatcher):
+                self._stopping.add(dispatcher)
+                dispatcher.add_done_callback(self._stopping.discard)
+        # From here we only wait, so a caller who gives up loses nothing but the
+        # waiting, and a second stop() waits for the same things.
+        if self._stopping:
+            # wait(), not await: a CancelledError here can only be our own.
+            await asyncio.wait(set(self._stopping))
         # Every task in _late has already been cancelled once (at its
         # deadline, or just now with the dispatcher). Cancelling again would
         # interrupt the cleanup it is running; give it the grace instead.
@@ -455,6 +471,7 @@ class MessageBus:
             "handler_errors": s.handler_errors,
             "handler_timeouts": s.handler_timeouts,
             "handler_cancelled": s.handler_cancelled,
+            "handler_interrupted": s.handler_interrupted,
             "late_handlers": sum(1 for t in self._late if not t.done()),
             "started_at": s.started_at,
             "subscriptions": len(self._subscriptions),
@@ -592,9 +609,10 @@ class MessageBus:
                 else:
                     cancel_once(task)       # section 5b, rule 1
                     self._watch_late(task)
+                    self._stats.handler_interrupted += 1
             raise
 
-        for task in pending:
+        for task in [t for t in tasks if t in pending]:    # in a repeatable order
             cancel_once(task)               # section 5b, rule 1
             self._watch_late(task)
             self._stats.handler_timeouts += 1
@@ -604,7 +622,7 @@ class MessageBus:
                 self._handler_timeout,
                 message.topic,
             )
-        for task in done:
+        for task in [t for t in tasks if t in done]:
             self._account(task, tasks[task].name, message.topic)
 
     def _account(self, task: asyncio.Task, name: str, topic: str) -> None:

@@ -50,6 +50,14 @@ and "AI" for AI systems, not "assistant".
 handle, add it to docs/DESIGN-NOTES.md. We would rather be read as modest than
 found out.
 
+**Lifecycle changes meet the hunter.** If you touch how nodes start, stop,
+fail or are supervised, run `python tests/interleavings.py --minutes 5` (with
+the package importable) before you open a pull request. It plays random
+interleavings of lifecycle calls and checks the promises of DESIGN-NOTES,
+sections 5a and 5b, after every step; the suite runs a few hundred of them,
+which catches regressions but not the rare ones. If it finds something, it
+prints a short trace and the line that replays it.
+
 ## Proposing a change
 
 For anything larger than a fix, open an issue first and describe the problem

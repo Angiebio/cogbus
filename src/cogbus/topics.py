@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from numbers import Number
 from typing import Any, Callable, Iterator, List, Mapping, Optional, Tuple
 
 from .errors import PayloadTypeError, TopicError, UnknownTopicError
@@ -164,14 +165,17 @@ class TopicSpec:
                 )
             types = expected if isinstance(expected, tuple) else (expected,)
             value = payload[key]
-            ok = isinstance(value, types)
-            # Python calls True an int. A schema that asks for a number should
-            # not be satisfied by a flag unless it says so.
-            if isinstance(value, bool) and bool not in types:
-                ok = False
-            # An int is an acceptable float (the usual numeric tower).
-            if not ok and float in types and isinstance(value, int) and not isinstance(value, bool):
-                ok = True
+            if isinstance(value, bool):
+                # Python calls True an int. A schema that asks for a number is
+                # not satisfied by a flag; one that asks for bool, or for
+                # something as wide as object, is.
+                ok = any(
+                    isinstance(value, kind) and (kind is bool or not issubclass(kind, Number))
+                    for kind in types
+                )
+            else:
+                # An int is an acceptable float (the usual numeric tower).
+                ok = isinstance(value, types) or (float in types and isinstance(value, int))
             if not ok:
                 raise PayloadTypeError(
                     f"topic {self.name!r}: payload key {key!r} must be "

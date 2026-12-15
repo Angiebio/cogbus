@@ -201,9 +201,12 @@ and a map is only useful if nothing can step off it.
   runs, the node is STOPPING. Stopping a FAILED node makes it STOPPED.
 - `fail(error)` is how a node says "I cannot continue". It is different from an
   exception in `process`, which is one bad message, counted and survived.
-- `start()` and `stop()` are serialised per node. `fail()` acts at once
-  instead: it changes a RUNNING node's state immediately and shares the
-  teardown, and on a node that is starting or stopping it only records the
+- `start()` takes its turn: it waits for a start or a cleanup under way.
+  `stop()` and `fail()` act the moment they are called: a stop called while
+  `on_start` runs is carried out as soon as it finishes, and a start still
+  waiting for its turn when `stop()` is called never begins (the owner's last
+  word wins). Cancelling the caller of `stop()` gives up the waiting, never the
+  stop. `fail()` on a node that is starting or stopping only records the
   error. Work left over from an ended lifetime can neither publish nor start,
   stop or fail the node. docs/DESIGN-NOTES.md, sections 5a and 5b, has the rules.
 
@@ -334,7 +337,7 @@ await bus.start()
 await registry.start_all()
 await supervisor.start()
 ...
-await supervisor.stop()       # first, or it will restart what you stop next
+await supervisor.stop()       # first: no restart or take-down under way while nodes stop
 await registry.stop_all()
 await bus.stop(drain=True)
 ```

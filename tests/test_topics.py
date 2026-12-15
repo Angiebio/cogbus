@@ -1,5 +1,7 @@
 """Topic names, subscription patterns, and typed topics."""
 
+import numbers
+
 import pytest
 
 from cogbus import (
@@ -136,6 +138,22 @@ def test_a_schema_rejects_what_does_not_fit(payload, complaint):
     topics.declare("sensor/temperature", schema={"celsius": float, "unit": str})
     with pytest.raises(PayloadTypeError, match=complaint):
         topics.require("sensor/temperature").check(payload)
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("kind, fits", [
+    (object, True), ((str, object), True), (bool, True), ((int, bool), True),
+    (int, False), (float, False), ((int, str), False), (numbers.Number, False),
+])
+def test_a_flag_fits_whatever_is_not_a_number(value, kind, fits):
+    topics = TopicRegistry()
+    topics.declare("state/flag", schema={"value": kind})
+    spec = topics.require("state/flag")
+    if fits:
+        spec.check({"value": value})
+    else:
+        with pytest.raises(PayloadTypeError):
+            spec.check({"value": value})
 
 
 def test_a_schema_may_offer_alternatives():
