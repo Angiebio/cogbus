@@ -1,27 +1,43 @@
 # cogbus
 
-**A small ROS-inspired node, topic and bus framework for long-running asyncio loops. Standard library only.**
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![Status: experimental](https://img.shields.io/badge/status-experimental-orange.svg)](#status)
 
-> Status: `0.1.0`, the first release, and experimental. Licence: Apache-2.0.
-> The design has months of use inside the lab's own system; this standalone
-> package is new and has no production use yet.
+**In-process publish/subscribe for long-running asyncio programs.** Nodes,
+topics, retained state, wiring checks and supervision, in about 3,900 lines of
+standard-library Python.
 
-cogbus is an in-process framework for building one program out of independent
-parts that talk only by publishing and subscribing to named topics. On top of
-plain publish/subscribe it adds what long-running loops turn out to need:
-retained state for parts that start late, typed topics, a registry that checks
-the wiring before anything runs, and a supervisor that restarts what crashes.
+cogbus lets you build one program out of independent parts that never call each
+other. Each part declares the topics it subscribes to and publishes on, and
+the bus does the rest. On top of plain publish/subscribe it adds what
+long-running loops turn out to need:
 
-It is about 3,600 lines of Python including comments, has no dependencies, and
-is meant to be read in an afternoon.
+- **retained state** for parts that start late;
+- **typed topics** that fail at the publisher;
+- **a registry** that checks the wiring before anything runs;
+- **a supervisor** that restarts what crashes.
 
-## Quickstart
+The vocabulary is borrowed from ROS. The scope is one Python process.
 
-Python 3.11 or newer. From a clone of this repository:
+## Installation
+
+Python 3.11 or newer. There are no runtime dependencies. cogbus is not on PyPI
+yet; install it from GitHub:
 
 ```
+pip install git+https://github.com/Angiebio/cogbus.git
+```
+
+or from a clone, for development:
+
+```
+git clone https://github.com/Angiebio/cogbus.git
+cd cogbus
 pip install -e .
 ```
+
+## Quickstart
 
 ```python
 import asyncio
@@ -57,229 +73,191 @@ asyncio.run(main())
 shout says: HELLO, BUS
 ```
 
-`Shout` never learns who sent the message or who reads the answer. That is the
-whole idea: you can add a second listener, replace the sender, or restart the
-node, and nothing else has to change.
+`Shout` never learns who sent the message or who reads the answer. You can add
+a second listener, replace the sender or restart the node, and nothing else
+changes.
 
-## The three primitives
+### State for latecomers
+
+Some topics carry state, not events. Declare one as retained, and a part that
+subscribes later is told the current value first:
+
+```python
+import asyncio
+from cogbus import Message, MessageBus, TopicRegistry
+
+topics = TopicRegistry()
+MOOD = topics.declare("agent/mood", schema={"label": str}, retained=True)
+
+async def main():
+    bus = MessageBus(topics=topics, strict_topics=True)
+    await bus.start()
+    await bus.publish(Message(MOOD, {"label": "curious"}))
+    await bus.drain()
+
+    async def latecomer(message):
+        print(f"joined late, and was told: {message.payload['label']}")
+
+    await bus.subscribe_with_retained(MOOD, latecomer, name="latecomer")
+    await bus.drain()
+    await bus.stop()
+
+asyncio.run(main())
+```
+
+```
+joined late, and was told: curious
+```
+
+A larger example, [examples/pipeline.py](examples/pipeline.py), puts a
+sensor, a loop and a store together. It checks the wiring and draws it as a
+Mermaid diagram, then lets the supervisor restart the sensor after it fails
+partway through.
+
+## Concepts
 
 | Primitive | What it is | In code |
 |-----------|------------|---------|
 | **Node** | A part that does one thing and declares its wiring | `LoopNode`, `StoreNode`, `SensorNode` |
-| **Topic** | A named channel, like `sensor/temperature` | a string; optionally declared in a `TopicRegistry` |
-| **Message** | What travels: an immutable envelope with a payload | `Message(topic, payload)` |
+| **Topic** | A named channel, such as `sensor/temperature` | a string, optionally declared in a `TopicRegistry` |
+| **Message** | An immutable envelope with a payload | `Message(topic, payload)` |
 
-and one rule, borrowed from robotics: **nodes do not call each other. They
-publish and subscribe.**
+One rule holds it together: **nodes do not call each other. They publish and
+subscribe.**
 
-Nodes come in three kinds, because that is how the work divides:
+- A **LoopNode** processes: a message comes in, work happens, a message goes out.
+- A **StoreNode** holds: it answers write, read and delete requests.
+- A **SensorNode** observes: it samples the world on a timer and reports.
 
-- a **LoopNode** processes things: a message comes in, work happens, a message goes out;
-- a **StoreNode** holds things: it answers write, read and delete requests;
-- a **SensorNode** observes things: it samples the world on a timer and reports.
+[docs/CONCEPTS.md](docs/CONCEPTS.md) covers each of these in depth.
 
-## What you get
+## Features
 
-- **Wildcard subscriptions** with a small, exact grammar: `chat/*` (one
-  segment), `chat/**` (everything below), `**` (everything).
-- **Retained topics.** The last message on a state topic is kept and handed to
-  anyone who subscribes later with `subscribe_with_retained`, as ROS 1
-  latches a topic (ROS 2: transient-local durability) or MQTT retains a
-  message. Nodes do this when they start: a restarted node is handed the
-  present state through the bus, ahead of anything newer.
-- **Typed topics.** Declare a topic's payload once; a publish that does not
-  fit raises at the publisher, not three nodes downstream.
-- **Priorities and time to live.** Urgent messages overtake; stale ones are dropped.
-- **Error isolation.** One failing subscriber never disturbs the others.
-- **A registry that checks the wiring.** It reports subscribers nobody
-  publishes to, publishers nobody hears, and undeclared topics, before
-  anything runs, and it can draw the system as a Mermaid diagram.
-- **A supervisor.** A node that fails (it calls `fail()`, or its start raises)
-  is restarted with exponential backoff; an exception on one message is an
-  error, counted and survived, not a crash. Nodes that keep failing have their
-  circuit opened and are retried after a cooldown; nodes that are busy but
-  finishing nothing are reported as stuck.
-- **Resource budgets.** Advisory per-loop quotas (tokens, calls, cents): past
-  a soft limit a loop is told to slow down, at the quota to stop. Nothing is
-  enforced; a loop that asks `supervisor.should_run(name)` before each round
-  is governed by it.
-- **Aggregate counters** on the bus for every fate a message and a handler
-  call can meet (delivered, rejected, expired, failed, timed out, cancelled,
-  cut off at shutdown); each node keeps a smaller set of its own. They
-  are counts, not a per-message trace.
+- **Wildcard subscriptions** with a small, exact grammar: `chat/*` matches one
+  segment, `chat/**` everything below, and `**` everything.
+- **Retained topics.** The last message on a state topic is kept for
+  subscribers that arrive later, like a latched topic in ROS 1, transient-local
+  durability in ROS 2, or a retained message in MQTT.
+- **Typed topics.** Declare a payload schema once. A publish that doesn't fit
+  raises at the publisher, not three nodes downstream.
+- **Priorities and time to live.** Urgent messages go first, and expired ones
+  are dropped.
+- **Error isolation.** A failing subscriber never disturbs the others.
+- **Wiring checks.** `NodeRegistry.validate_topology()` reports subscribers
+  nobody publishes to, publishers nobody hears, and undeclared topics, before
+  anything runs. `to_mermaid()` draws the result.
+- **Supervision.** A node that fails is restarted with exponential backoff. A
+  node that keeps failing has its circuit opened and is retried after a
+  cooldown. A node that is busy but finishing nothing is reported as stuck.
+- **Advisory budgets.** Per-loop quotas, in tokens, calls or cents, tell a loop
+  to slow down at a soft limit and to stop at the quota. Nothing is enforced;
+  a loop that asks before each round is governed by them.
+- **Counters** on the bus for every fate a message can meet (delivered,
+  rejected, expired, failed, timed out, cancelled), and a smaller set on each
+  node. They are counts, not a per-message trace.
 
-A larger example, [examples/pipeline.py](examples/pipeline.py), wires a sensor,
-a loop and a store together, kills the sensor part of the way through and lets
-the supervisor bring it back:
+## When to use it, and when not to
 
-```mermaid
-flowchart LR
-    n0{{"thermometer"}}
-    n1(["smoother"])
-    n2[("history")]
-    n0 -- "sensor/temperature" --> n1
-    n1 -- "climate/average" --> n2
-```
+cogbus fits when you have **several long-running asyncio loops in one
+process** that must cooperate without knowing about each other. It was built
+for an AI agent that runs for days, with a conversation loop, a background
+reflection loop, memory writers and a few sensors on one event loop. It also
+fits when you want to add, remove or restart parts without touching the
+others, when some of what flows is state, or when you want to check the wiring
+instead of finding a disconnected part at runtime.
 
-(The diagram is printed by the example itself, from `registry.to_mermaid()`.
-After `pip install -e .`, run it with `python examples/pipeline.py`.)
+Reach for something else in these cases:
 
-## When to use it
+| You need | Use |
+|----------|-----|
+| More than one process or machine | NATS, Redis, MQTT or ROS 2 |
+| Messages that survive a crash, or delivery stronger than at-most-once | A durable broker, or Temporal |
+| Durable multi-step workflows with retries and timers | Temporal |
+| A language-model graph with checkpoints and human-in-the-loop pauses | LangGraph (it can run inside a node) |
+| CPU-bound parallel work | Ray or `multiprocessing` |
+| Robots and real time | ROS 2 |
+| Two tasks and a queue | `asyncio.Queue` |
 
-- You have **several long-running asyncio loops in one process** that must
-  cooperate without knowing about each other. The case it was built for is an
-  AI agent that runs for days: a conversation loop, a background reflection
-  loop, memory writers and a handful of sensors, all sharing one event loop.
-- You want to **add, remove or restart a part** without editing the others.
-- Some of what flows is **state rather than events**, and parts that start
-  late need the current value.
-- You want to **see and check the wiring** instead of discovering at runtime
-  that a component was never connected.
-- You want something **small enough to own**: no broker, no dependencies, no
-  code generation.
+[docs/COMPARISON.md](docs/COMPARISON.md) compares these in detail, including
+where the alternatives are simply better.
 
-## When not to use it
+## Status
 
-- **More than one process or machine.** Use NATS, Redis, MQTT or ROS 2. This
-  bus lives in one event loop and has no network transport.
-- **Messages that must survive a restart**, or any guarantee stronger than
-  best-effort, at-most-once delivery (a message can expire, be shed when a
-  queue is full, or be lost to a failing handler or a shutdown). Use a
-  durable broker, or Temporal.
-- **Durable multi-step workflows** with retries, timers and history. Use Temporal.
-- **Orchestrating a language-model graph** with checkpoints and
-  human-in-the-loop pauses. Use LangGraph; you can still run it inside a node.
-- **CPU-bound parallel work.** Use Ray or `multiprocessing`.
-- **Robots and real time.** Use ROS 2, which this borrows its vocabulary from.
-- **Two tasks and a queue.** Use `asyncio.Queue`. You do not need a framework.
+**0.1.0 is the first release, and it is experimental.** The design has been in
+use inside the lab's own system since January 2026. This standalone port is
+new and has no production use yet. Names and behaviour may change before 1.0,
+and [CHANGELOG.md](CHANGELOG.md) will say when they do.
 
-[docs/COMPARISON.md](docs/COMPARISON.md) goes through each of these properly,
-including where the alternatives are simply better.
+### Known limitations
 
-## Limits you should know before you start
+These are the main ones to know before you start. The full list, with the
+reasoning behind each, is in
+[docs/DESIGN-NOTES.md, section 14](docs/DESIGN-NOTES.md#14-known-limitations).
 
-- **One process, one event loop, no persistence.** A crash of the process
-  loses every queued and retained message.
-- **No backpressure.** Each priority has a bounded queue. When it is full,
-  `publish()` returns `False` and the message is not accepted. Publishers are
-  never slowed down.
-- **A subscription hears only what is published after it** (a retained
-  value, replayed first, is the exception). A stopping node may still publish
-  results finished within its `STOP_GRACE`, and nothing after.
-- **Dispatch is sequential.** Messages are delivered one at a time, first in,
-  first out within a priority, and the next one waits until every subscriber
-  of the current one has finished or overrun `handler_timeout`. A handler that
-  awaits a 30-second model call delays everything behind it. Set
-  `handler_timeout`, or hand long work to a task of your own.
-- **The supervisor shares the process it watches.** It cannot rescue a dead
-  process or interrupt code that blocks the event loop without awaiting.
-- **Young code.** The design has months of use inside the lab's own system;
-  none of this standalone code has production use. It is a port, not a copy,
-  and it is new; treat it as experimental. It has been tested on Python
-  3.11, 3.12 and 3.13 on Windows; the CI matrix (3.11 to 3.14 on Linux, macOS
-  and Windows) is written and has not run yet.
+- **One process, one event loop, no persistence.** If the process dies, every
+  queued and retained message is lost.
+- **Best-effort, at-most-once delivery.** A message can expire, be refused
+  when its queue is full (`publish()` returns `False`), or be lost to a
+  failing handler or a shutdown. Publishers are never slowed down.
+- **Sequential dispatch.** Messages are delivered one at a time, in order
+  within a priority. A slow handler delays everything behind it, so set
+  `handler_timeout` or hand long work to a task of your own.
+- **The supervisor shares the process it watches.** It can't rescue a dead
+  process, or interrupt code that blocks the event loop.
+- **Eager task scheduling is not supported.** No task cogbus creates may run
+  before `create_task` returns. The bus, nodes and supervisor refuse the
+  standard eager task factories when they start, but that check is
+  best-effort: a custom factory, or eager execution switched on later, can get
+  past it.
 
-[docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md) explains each limit and why it is there.
+### Review and testing
 
-## Known limitations in 0.1.0
-
-Seven independent reviews looked for concurrency and lifecycle defects before
-release. These are what is still open, on purpose and in writing
-(docs/DESIGN-NOTES.md, section 14, has the detail):
-
-- **Eager task scheduling is not supported, and its refusal is best-effort.**
-  cogbus needs non-eager task scheduling for as long as it runs: no task it
-  creates may run before `create_task` returns. `MessageBus.start()`,
-  `BaseNode.start()`, `LoopSupervisor.start()` and `check_once()` raise
-  `FrameworkError` on a loop using the standard eager factories (Python 3.12
-  and later) or any factory that runs their probe task eagerly. The check is
-  best-effort and cached by factory identity; a selective or stateful
-  factory, or eager execution switched on after startup, can get past it.
-- **Shutting down from a handler:** hand the stop to a task of your own and
-  return. `bus.stop()` from a handler cancels that handler, and
-  `bus.stop(drain=True)` from a handler waits for itself.
-- **Stop the nodes after the supervisor.** `supervisor.stop()` cannot hold
-  back a restart whose `on_start` swallows the cancellation; that node can be
-  left running.
-- **A cleanup has no deadline unless it is a supervisor's.** A node whose
-  `on_stop` never returns holds up every later `start()` and `stop()` of it.
-- **Late handlers are not capped.** A handler that overruns `handler_timeout`
-  and ignores cancellation keeps running while later messages start new
-  handler tasks. They are counted (`late_handlers`) and waited for at
-  shutdown, but nothing quarantines or limits them.
-- **Bulk registry calls give way to later ones.** An overtaken `start_all` or
-  `stop_all` is not interrupted: it lets the node it is on finish, then skips
-  the rest. That can be before or after the later call has finished, and a
-  `start_all` whose current node fails still raises, so wait for the latest
-  call to know the outcome. A supervisor may restart a crashed node that a
-  `stop_all` has not reached yet (it is stopped when the `stop_all` gets
-  there).
-- **Cancelling `stop_all()` ends the traversal.** Stops already issued stand,
-  but nodes it has not reached are left untouched. Keep the shutdown task and
-  await it, or call `stop_all()` again.
-- **Bulk calls check membership by object identity.** Before each node, a
-  bulk call asks whether that very object is still registered. Unregistering
-  and re-registering the same object does not take it out of an earlier
-  call's plan.
-- **Budget events can arrive out of order.** Each event describes the
-  `record_usage()` call that made it, but concurrent calls can finish
-  delivering their events in any order through an `on_event` sink that
-  awaits. The events are not a serialised feed of the current state;
-  serialise reporting when ordering matters.
-- **The interleaving hunter** (`tests/interleavings.py`) judges what a bulk
-  call does at each node it reaches; it does not establish that the call
-  reaches every node it should. It does not cover hooks that never finish,
-  budgets, retained-replay ordering beyond a few messages, node replacement
-  in the supervisor, nested nodes, eager execution, or real I/O. Unit tests
-  cover parts of this one call at a time: they check that bulk calls reach
-  their nodes in the basic cases, the eager tests establish only that the
-  standard eager factories are refused, and nothing in the suite tests
-  integration with real I/O.
+Before release, the code went through seven rounds of independent review
+focused on concurrency and lifecycle defects. The reviewers were AI models
+working from the code and the tests. Each defect fixed in response is pinned by
+a regression test, and what is still open is in the design notes linked
+above. The suite has been run on Python 3.11, 3.12 and 3.13; CI covers 3.11
+to 3.14 on Linux, macOS and Windows.
 
 ## Documentation
 
-- [docs/CONCEPTS.md](docs/CONCEPTS.md): nodes, topics, messages, retained state, supervision
-- [docs/COMPARISON.md](docs/COMPARISON.md): ROS 2, LangGraph, Temporal, Ray, asyncio queues, NATS and Redis
-- [docs/DESIGN-NOTES.md](docs/DESIGN-NOTES.md): decisions, limitations, and what is not built
-- [docs/ORIGIN.md](docs/ORIGIN.md): why a small research lab built this
-- [examples/](examples/): `echo.py` and `pipeline.py` (install first:
-  `pip install -e .`)
-- [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.md](CONTRIBUTING.md)
+- [Concepts](docs/CONCEPTS.md): nodes, topics, messages, retained state and supervision
+- [Comparison](docs/COMPARISON.md): ROS 2, LangGraph, Temporal, Ray, asyncio queues, NATS and Redis
+- [Design notes](docs/DESIGN-NOTES.md): decisions, limits, known limitations, and what is not built yet
+- [Origin](docs/ORIGIN.md): why a small research lab built this
+- [Examples](examples/): `echo.py` and `pipeline.py`
 
 ## Development
 
 ```
+git clone https://github.com/Angiebio/cogbus.git
+cd cogbus
 python -m venv .venv
 .venv/bin/python -m pip install pytest        # Windows: .venv\Scripts\python
 .venv/bin/python -m pytest
 ```
 
-The tests need only pytest and run from a fresh clone without installing the
-package. They finish in a few seconds. Supervisor, budget and pending-request
-timing is tested with a clock the tests move by hand; handler timeouts,
-sensors and lifecycle races use short real timers.
+The tests need only pytest, and they run from a fresh clone without
+installing the package. The suite takes a few seconds. Supervisor, budget and
+pending-request timing is tested with a clock the tests move by hand, and
+lifecycle races are searched for by a seeded interleaving explorer
+(`tests/interleavings.py`).
 
-## Where it comes from
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-cogbus was built by [The Real Cat AI Labs](https://therealcat.ai), a small
-nonprofit research lab that studies long-running AI agents with persistent
-memory. It began as the internal wiring of the lab's own system, after one too
-many features that were built and tested and never connected to anything.
-The story is in [docs/ORIGIN.md](docs/ORIGIN.md).
+## About
 
-## Contact
+cogbus is maintained by [The Real Cat AI Labs](https://therealcat.ai), a small
+nonprofit research lab studying long-running AI agents with persistent memory.
+It began as the internal wiring of the lab's own system, after too many
+features were built and tested but never connected to anything.
+[docs/ORIGIN.md](docs/ORIGIN.md) tells that story.
 
-Questions, ideas, or anything you would rather not put in a public issue:
-innovate@therealcat.ai. To report a security problem, see
+Questions, or anything you'd rather not raise in a public issue:
+innovate@therealcat.ai. To report a security problem, please follow
 [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 Copyright 2026 Angela N Johnson.
-
-We chose a permissive licence with an explicit patent grant so that anyone can
-build on this, including other open-source projects under permissive licences,
-and so that it sits easily beside the systems it borrows from: Ray, NATS and
-most of ROS 2 are Apache-2.0 too (ROS 2 also carries code from ROS 1 under
-BSD-3-Clause).

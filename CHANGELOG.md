@@ -3,7 +3,7 @@
 This project follows [Keep a Changelog](https://keepachangelog.com/) and, from
 1.0 onwards, semantic versioning. Before 1.0, minor versions may break things.
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-15
 
 The first public version, under the Apache-2.0 licence: a port of the node,
 topic and bus framework that had lived inside the lab's own application since
